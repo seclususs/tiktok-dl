@@ -1,12 +1,15 @@
+import base64
+import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup, Tag
+from bs4.element import NavigableString
 
 from ttdl.config import AppConfig
 from ttdl.events import Reporter
@@ -14,6 +17,7 @@ from ttdl.models import PhotoMetadata
 
 BASE_URL: Final[str] = "https://musicaldown.com"
 HOMEPAGE_URL: Final[str] = f"{BASE_URL}/en"
+VERIFY_URL: Final[str] = f"{BASE_URL}/verify"
 DEFAULT_UA: Final[str] = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0"
@@ -23,18 +27,23 @@ RETRY_SLEEP_SECONDS: Final[float] = 2.0
 IMAGE_POST_MARKER: Final[str] = "__IMAGE_POST__"
 CONVERT_KEYWORD: Final[str] = "CONVERT VIDEO NOW"
 TOAST_REGEX: Final[re.Pattern[str]] = re.compile(r"M\.toast\(\{\s*html:\s*'([^']+)'")
+MD_ERROR_REGEX: Final[re.Pattern[str]] = re.compile(r"#md-error=(\d+)")
+PHOTO_HTML_SELECTOR: Final[str] = (
+    "section.photo-file, [data-slides], ol.photo-grid, "
+    'a[data-event="photo_download_click"], button#ZipButton, button#SlideButton'
+)
 
 
 def _parse_musicaldown_form(
     soup: BeautifulSoup, post_url: str
 ) -> tuple[str, dict[str, str]]:
-    form = soup.find("form")
+    form = soup.find("form", id="submit-form") or soup.find("form")
     if not isinstance(form, Tag):
         raise TypeError("Scraper form not found")
 
     action_raw = form.get("action")
-    action_str = str(action_raw) if action_raw else ""
-    action_url = f"{BASE_URL}{action_str}" if action_str.startswith("/") else action_str
+    action_str = str(action_raw).strip() if action_raw else ""
+    action_url = urljoin(HOMEPAGE_URL, action_str)
 
     data: dict[str, str] = {}
     for inp in form.find_all("input"):
@@ -42,12 +51,142 @@ def _parse_musicaldown_form(
         if not name:
             continue
 
-        if str(inp.get("type") or "") in ("text", "url"):
+        inp_type = str(inp.get("type") or "").strip().lower()
+        if name == "url" or inp_type in ("text", "url"):
             data[name] = post_url
         else:
             data[name] = str(inp.get("value") or "")
 
     return action_url, data
+
+
+def _extract_verify_error(payload: dict[str, Any]) -> str | None:
+    err_obj = payload.get("error")
+
+    if isinstance(err_obj, dict):
+        msg = str(err_obj.get("message") or err_obj.get("type") or "").strip()
+        return msg or None
+
+    if isinstance(err_obj, str) and err_obj.strip():
+        return err_obj.strip()
+
+    return None
+
+
+def _request_verify(
+    session: requests.Session, payload: dict[str, str]
+) -> tuple[requests.Response, dict[str, Any]]:
+    resp = session.post(
+        VERIFY_URL,
+        data=payload,
+        headers={
+            "Referer": HOMEPAGE_URL,
+            "Origin": BASE_URL,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        timeout=REQUEST_TIMEOUT,
+    )
+    try:
+        raw = resp.json()
+    except ValueError:
+        raw = {}
+
+    data: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    return resp, data
+
+
+def _raise_for_verify_failure(resp: requests.Response, data: dict[str, Any]) -> None:
+    err_msg = _extract_verify_error(data)
+    if err_msg:
+        raise ValueError(f"Scraper rejected: {err_msg}")
+
+    resp.raise_for_status()
+
+
+def _fetch_verify_token(
+    session: requests.Session,
+    lang: str,
+    *,
+    retry: bool = False,
+    error_code: str | None = None,
+) -> tuple[str, str | None]:
+    payload: dict[str, str] = {"action": "token", "lang": lang}
+    if retry:
+        payload["retry"] = "1"
+
+    if error_code:
+        payload["error"] = error_code
+
+    resp, data = _request_verify(session, payload)
+    if resp.status_code >= 400:
+        _raise_for_verify_failure(resp, data)
+
+    token = str(data.get("token") or "").strip()
+    err_msg = _extract_verify_error(data)
+    if error_code is None and not token:
+        if err_msg:
+            raise ValueError(f"Scraper rejected: {err_msg}")
+        raise ValueError("Scraper verification missing token")
+
+    return token, err_msg
+
+
+def _verify_submission(
+    session: requests.Session, form_data: dict[str, str], post_url: str
+) -> None:
+    lang = form_data.get("lang") or "en"
+    token, _ = _fetch_verify_token(session, lang)
+
+    submit_payload: dict[str, str] = {
+        "action": "submit",
+        "url": post_url,
+        "lang": lang,
+        "token": token,
+    }
+    resp, data = _request_verify(session, submit_payload)
+    if resp.status_code == 403:
+        token, _ = _fetch_verify_token(session, lang, retry=True)
+        submit_payload["token"] = token
+        resp, data = _request_verify(session, submit_payload)
+
+    if resp.status_code >= 400:
+        _raise_for_verify_failure(resp, data)
+
+    err_msg = _extract_verify_error(data)
+    if err_msg:
+        raise ValueError(f"Scraper rejected: {err_msg}")
+
+    ticket = str(data.get("ticket") or "").strip()
+    if not ticket:
+        raise ValueError("Scraper verification missing ticket")
+
+    form_data["token"] = token
+    form_data["ticket"] = ticket
+
+
+def _check_redirect_error(
+    session: requests.Session, resp: requests.Response, lang: str
+) -> None:
+    locations = [
+        resp.url,
+        *(str(h.headers.get("Location") or "") for h in resp.history),
+    ]
+
+    for target in locations:
+        match = MD_ERROR_REGEX.search(target)
+        if not match:
+            continue
+
+        err_code = match.group(1)
+        err_msg: str | None = None
+        try:
+            _, err_msg = _fetch_verify_token(session, lang, error_code=err_code)
+        except Exception:
+            pass
+
+        if err_msg:
+            raise ValueError(f"Scraper rejected: {err_msg}")
+        raise ValueError(f"Scraper rejected (error {err_code})")
 
 
 def _check_toast_error(html_content: str) -> None:
@@ -56,15 +195,41 @@ def _check_toast_error(html_content: str) -> None:
         raise ValueError(f"Scraper rejected: {error_match.group(1)}")
 
 
+def _clean_link_text(link: Tag) -> str:
+    parts: list[str] = []
+
+    for node in link.find_all(string=True):
+        if not isinstance(node, NavigableString):
+            continue
+
+        if node.find_parent("i", class_="material-icons") is not None:
+            continue
+
+        stripped = str(node).strip()
+        if stripped:
+            parts.append(stripped)
+
+    return " ".join(parts)
+
+
+def _is_photo_post(soup: BeautifulSoup, html_content: str) -> bool:
+    return (
+        CONVERT_KEYWORD in html_content.upper()
+        or soup.select_one(PHOTO_HTML_SELECTOR) is not None
+    )
+
+
 def _extract_mp4_links(html_content: str) -> list[tuple[str, str]]:
     soup = BeautifulSoup(html_content, "html.parser")
     valid_links: list[tuple[str, str]] = []
 
-    for link in soup.find_all("a", href=True):
-        href = str(link.get("href", ""))
-        text = str(link.get_text(strip=True)).upper()
-        if href and "MP4" in text:
-            valid_links.append((urljoin(BASE_URL, href), text))
+    for link in soup.select('a[data-event="hd_download_click"][href]'):
+        href = str(link.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+
+        text = _clean_link_text(link).upper()
+        valid_links.append((urljoin(BASE_URL, href), text))
 
     return valid_links
 
@@ -73,9 +238,39 @@ def _extract_photo_urls(html_content: str) -> list[str]:
     soup = BeautifulSoup(html_content, "html.parser")
     photo_links: list[str] = []
 
+    slide_anchors = soup.select(
+        'a[data-event="photo_download_click"][href], ol.photo-grid a[href]'
+    )
+    for link in slide_anchors:
+        href = str(link.get("href") or "").strip()
+        if href and not href.startswith(("#", "javascript:")):
+            resolved = urljoin(BASE_URL, href)
+            if resolved not in photo_links:
+                photo_links.append(resolved)
+
+    if photo_links:
+        return photo_links
+
+    slides_el = soup.select_one("[data-slides]")
+    if isinstance(slides_el, Tag):
+        raw_b64 = str(slides_el.get("data-slides") or "").strip()
+        if raw_b64:
+            try:
+                padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+                slides_json = json.loads(base64.b64decode(padded).decode("utf-8"))
+                if isinstance(slides_json, dict):
+                    for item in slides_json.get("images") or ():
+                        if isinstance(item, str) and item.strip():
+                            photo_links.append(item.strip())
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+
+    if photo_links:
+        return photo_links
+
     for link in soup.find_all("a", href=True):
         href = str(link.get("href") or "").strip()
-        text = link.get_text(strip=True).upper()
+        text = _clean_link_text(link).upper()
 
         if text == "DOWNLOAD":
             if href.startswith("/"):
@@ -85,8 +280,16 @@ def _extract_photo_urls(html_content: str) -> list[str]:
                 photo_links.append(href)
 
     if not photo_links:
+        for img in soup.select(".photo-preview img[src]"):
+            src = str(img.get("src") or "").strip()
+            if src:
+                photo_links.append(urljoin(BASE_URL, src))
+
+    if not photo_links:
         for img in soup.find_all("img"):
-            src = str(img.get("src") or "")
+            if img.find_parent(class_="video-avatar"):
+                continue
+            src = str(img.get("src") or "").strip()
             if src and ("tiktokcdn" in src or "p16" in src):
                 photo_links.append(src)
 
@@ -120,14 +323,21 @@ class MusicalDownScraper:
 
                     soup = BeautifulSoup(resp_home.text, "html.parser")
                     action_url, form_data = _parse_musicaldown_form(soup, post_url)
+                    if "token" in form_data or "ticket" in form_data:
+                        _verify_submission(session, form_data, post_url)
 
-                    session.headers.update({"Referer": HOMEPAGE_URL})
                     r_post = session.post(
-                        action_url, data=form_data, timeout=REQUEST_TIMEOUT
+                        action_url,
+                        data=form_data,
+                        headers={"Referer": HOMEPAGE_URL, "Origin": BASE_URL},
+                        timeout=REQUEST_TIMEOUT,
                     )
                     r_post.raise_for_status()
 
                     html_content = r_post.text
+                    _check_redirect_error(
+                        session, r_post, form_data.get("lang") or "en"
+                    )
                     _check_toast_error(html_content)
 
                     self._last_url = post_url
@@ -151,16 +361,13 @@ class MusicalDownScraper:
         if not html_content:
             raise ValueError("Empty response from scraper")
 
-        if CONVERT_KEYWORD in html_content.upper():
+        soup = BeautifulSoup(html_content, "html.parser")
+        if _is_photo_post(soup, html_content):
             return IMAGE_POST_MARKER
 
         valid_links = _extract_mp4_links(html_content)
         if not valid_links:
             raise ValueError("No download link found on page")
-
-        for href, text in valid_links:
-            if "HD" in text:
-                return href
 
         return valid_links[0][0]
 
@@ -174,7 +381,8 @@ class MusicalDownScraper:
         if not html_content:
             raise ValueError("Empty response from scraper")
 
-        if CONVERT_KEYWORD not in html_content.upper():
+        soup = BeautifulSoup(html_content, "html.parser")
+        if not _is_photo_post(soup, html_content):
             return []
 
         photo_links = _extract_photo_urls(html_content)
