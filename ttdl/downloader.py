@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import json
 import os
 import shutil
@@ -19,9 +20,12 @@ from ttdl.models import PhotoMetadata, PostItem
 from ttdl.utils import DEFAULT_UA
 
 DEFAULT_REFERER: Final[str] = "https://musicaldown.com/"
-SHIFTED_START_THRESHOLD: Final[float] = 0.110
+SHIFTED_START_THRESHOLD: Final[float] = 0.090
+VFR_RELATIVE_DIFF_THRESHOLD: Final[float] = 0.05
 EXIF_DATETIME_FORMAT: Final[str] = "%Y:%m:%d %H:%M:%S"
 ISO_DATETIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
+HDR_COLOR_TRANSFERS: Final[frozenset[str]] = frozenset({"arib-std-b67", "smpte2084"})
+HDR_10BIT_PIX_FMT_MARKERS: Final[tuple[str, ...]] = ("p10", "p12", "010", "012")
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,12 @@ class VideoStreamInfo:
     height: int
     duration_s: float
     start_time_s: float
+    pix_fmt: str = ""
+    color_transfer: str = ""
+    color_primaries: str = ""
+    color_space: str = ""
+    r_fps: float = 0.0
+    avg_fps: float = 0.0
 
     @property
     def min_dimension(self) -> int:
@@ -40,6 +50,34 @@ class VideoStreamInfo:
         return (self.start_time_s < 0.0) or (
             self.start_time_s >= SHIFTED_START_THRESHOLD
         )
+
+    @property
+    def is_hdr_transfer(self) -> bool:
+        return (
+            self.color_transfer.lower() in HDR_COLOR_TRANSFERS
+            or self.color_primaries.lower() == "bt2020"
+            or self.color_space.lower().startswith("bt2020")
+        )
+
+    @property
+    def is_hdr(self) -> bool:
+        pix = self.pix_fmt.lower()
+        return self.is_hdr_transfer or any(
+            marker in pix for marker in HDR_10BIT_PIX_FMT_MARKERS
+        )
+
+    @property
+    def is_vfr(self) -> bool:
+        if self.r_fps <= 0.0 or self.avg_fps <= 0.0:
+            return False
+        return (
+            abs(self.r_fps - self.avg_fps) / max(self.r_fps, self.avg_fps)
+            >= VFR_RELATIVE_DIFF_THRESHOLD
+        )
+
+    @property
+    def needs_encode(self) -> bool:
+        return self.is_shifted or self.is_hdr or self.is_vfr
 
 
 @dataclass(frozen=True)
@@ -59,6 +97,28 @@ def _parse_content_length(header_val: str | None) -> int:
         return 0
 
 
+def _parse_frame_rate(raw_rate: object) -> float:
+    if not isinstance(raw_rate, str):
+        return 0.0
+
+    text = raw_rate.strip()
+    if not text or text == "N/A":
+        return 0.0
+
+    try:
+        if "/" in text:
+            num_str, den_str = text.split("/", 1)
+            num = float(num_str)
+            den = float(den_str)
+            val = num / den if den > 0.0 else 0.0
+        else:
+            val = float(text)
+    except ValueError:
+        return 0.0
+
+    return val if val > 0.0 else 0.0
+
+
 def _probe_video_file(path: Path) -> VideoStreamInfo:
     probe_out = subprocess.check_output(
         [
@@ -70,7 +130,11 @@ def _probe_video_file(path: Path) -> VideoStreamInfo:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,duration,start_time",
+            (
+                "stream=width,height,duration,start_time,"
+                "pix_fmt,color_transfer,color_primaries,color_space,"
+                "r_frame_rate,avg_frame_rate"
+            ),
             "-of",
             "json",
             str(path),
@@ -106,6 +170,46 @@ def _probe_video_file(path: Path) -> VideoStreamInfo:
         height=height,
         duration_s=duration_s,
         start_time_s=start_time_s,
+        pix_fmt=str(stream_info.get("pix_fmt") or ""),
+        color_transfer=str(stream_info.get("color_transfer") or ""),
+        color_primaries=str(stream_info.get("color_primaries") or ""),
+        color_space=str(stream_info.get("color_space") or ""),
+        r_fps=_parse_frame_rate(stream_info.get("r_frame_rate")),
+        avg_fps=_parse_frame_rate(stream_info.get("avg_frame_rate")),
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _has_zscale_tonemap() -> bool:
+    with contextlib.suppress(subprocess.SubprocessError, OSError):
+        out = subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-filters"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return all(f" {name} " in out for name in ("setparams", "zscale", "tonemap"))
+    return False
+
+
+def _build_hdr_tonemap_filter(info: VideoStreamInfo) -> str:
+    if not _has_zscale_tonemap():
+        return "colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p"
+
+    prim = info.color_primaries.lower()
+    in_prim = prim if prim in ("bt2020", "bt709") else "bt2020"
+    trc = info.color_transfer.lower()
+    in_trc = trc if trc in HDR_COLOR_TRANSFERS else "arib-std-b67"
+    csp = info.color_space.lower()
+
+    if csp not in ("bt2020nc", "bt2020c", "bt709"):
+        in_csp = "bt709" if in_prim == "bt709" else "bt2020nc"
+    else:
+        in_csp = csp
+
+    return (
+        f"setparams=color_primaries={in_prim}:color_trc={in_trc}:colorspace={in_csp},"
+        "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+        "tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
     )
 
 
@@ -123,28 +227,63 @@ def _build_ffmpeg_copy_cmd(source: Path, target: Path, iso_time: str) -> list[st
     ]
 
 
-def _build_ffmpeg_encode_cmd(source: Path, target: Path, iso_time: str) -> list[str]:
-    return [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(source),
-        "-c:v",
-        "libx265",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-tag:v",
-        "hvc1",
-        "-c:a",
-        "copy",
-        "-movflags",
-        "+faststart",
-        "-metadata",
-        f"creation_time={iso_time}",
-        str(target),
-    ]
+def _build_ffmpeg_encode_cmd(
+    source: Path,
+    target: Path,
+    iso_time: str,
+    info: VideoStreamInfo | None = None,
+) -> list[str]:
+    cmd = ["ffmpeg", "-y", "-i", str(source)]
+    x265_params = "bframes=0"
+    if info and info.is_hdr_transfer:
+        cmd.extend(["-vf", _build_hdr_tonemap_filter(info)])
+        x265_params = "bframes=0:colorprim=bt709:transfer=bt709:colormatrix=bt709"
+
+    cmd.extend(
+        [
+            "-c:v",
+            "libx265",
+            "-preset",
+            "medium",
+            "-crf",
+            "18",
+            "-x265-params",
+            x265_params,
+            "-tag:v",
+            "hvc1",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    )
+
+    if info and info.is_hdr_transfer:
+        cmd.extend(
+            [
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt709",
+            ]
+        )
+
+    if info and info.is_vfr:
+        target_fps = max(1, round(info.avg_fps))
+        cmd.extend(["-fps_mode", "cfr", "-r", str(target_fps)])
+
+    cmd.extend(
+        [
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            "-metadata",
+            f"creation_time={iso_time}",
+            str(target),
+        ]
+    )
+    return cmd
 
 
 def _inject_exif_datetime(photo_path: Path, datetime_obj: datetime) -> None:
@@ -309,10 +448,10 @@ class MediaDownloader:
         info: VideoStreamInfo,
     ) -> None:
         iso_time = metadata.datetime_obj.strftime(ISO_DATETIME_FORMAT)
-        if not info.is_shifted:
+        if not info.needs_encode:
             cmd = _build_ffmpeg_copy_cmd(temp_raw, temp_proc, iso_time)
         else:
-            cmd = _build_ffmpeg_encode_cmd(temp_raw, temp_proc, iso_time)
+            cmd = _build_ffmpeg_encode_cmd(temp_raw, temp_proc, iso_time, info)
 
         self._execute_ffmpeg_process(cmd)
         shutil.move(temp_proc, metadata.output_path)
