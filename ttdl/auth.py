@@ -1,21 +1,23 @@
-import subprocess
+from __future__ import annotations
+
+import contextlib
 import time
 from collections.abc import Sequence
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from playwright.sync_api import BrowserContext, Page, Playwright
-
-from ttdl.browser import detect_browser
 from ttdl.config import AppConfig
+from ttdl.errors import TtdlError
 from ttdl.events import Reporter
 from ttdl.termux import is_termux
+
+if TYPE_CHECKING:
+    from playwright.sync_api import BrowserContext, Page
 
 TIKTOK_LOGIN_URL: Final[str] = "https://www.tiktok.com/login"
 SESSION_COOKIE_NAMES: Final[tuple[str, ...]] = ("sessionid_ss", "sessionid")
 ONE_YEAR_SECONDS: Final[int] = 31536000
 AUTH_TIMEOUT_SECONDS: Final[int] = 300
 AUTH_POLL_INTERVAL_SECONDS: Final[float] = 1.5
-CDP_URL: Final[str] = "http://localhost:9222"
 
 
 def export_netscape_cookies(cookies: Sequence[Any]) -> str:
@@ -62,59 +64,9 @@ class AuthManager:
         self.config = config
         self.reporter = reporter
 
-    def _init_termux_context(self, p: Playwright) -> tuple[BrowserContext, Page]:
-        subprocess.run(
-            [
-                "adb",
-                "forward",
-                "tcp:9222",
-                "localabstract:chrome_devtools_remote",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        subprocess.run(
-            [
-                "adb",
-                "shell",
-                "am",
-                "start",
-                "-n",
-                "com.android.chrome/com.google.android.apps.chrome.Main",
-                "-d",
-                "about:blank",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        time.sleep(3)
-        browser = p.chromium.connect_over_cdp(CDP_URL)
-        context = browser.contexts[0]
-        page = context.pages[0] if context.pages else context.new_page()
-        return context, page
-
-    def _init_desktop_context(self, p: Playwright) -> tuple[BrowserContext, Page]:
-        browser_name, default_path = detect_browser()
-        browser_path = self.config.browser_executable or default_path
-        session_dir = self.config.session_dir / browser_name
-        session_dir.mkdir(parents=True, exist_ok=True)
-
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(session_dir),
-            executable_path=browser_path,
-            headless=False,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized",
-                "--no-first-run",
-            ],
-            ignore_default_args=["--enable-automation"],
-            no_viewport=True,
-        )
-        page = context.pages[0] if context.pages else context.new_page()
-        return context, page
-
     def _wait_for_login(self, context: BrowserContext, page: Page) -> bool:
+        from playwright.sync_api import Error as PlaywrightError
+
         start_time = time.time()
 
         while time.time() - start_time < AUTH_TIMEOUT_SECONDS:
@@ -124,32 +76,32 @@ class AuthManager:
                     break
                 if _has_session_cookie(context.cookies()):
                     return True
-            except Exception:
+            except PlaywrightError:
                 break
 
         return False
 
     def login(self) -> int:
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            self.reporter.error("Playwright is not installed")
-            self.reporter.info("Run: pip install .")
-            return 1
-
         if is_termux():
             from ttdl.termux import setup_termux
 
             setup_termux(self.reporter)
 
+        try:
+            from playwright.sync_api import Error as PlaywrightError
+            from playwright.sync_api import sync_playwright
+
+            from ttdl.browser import launch_browser_context
+        except ImportError:
+            self.reporter.error("Playwright is not installed")
+            self.reporter.info("Run: pip install .")
+            return 1
+
         self.reporter.info("Starting login session")
         with sync_playwright() as p:
             context: BrowserContext | None = None
             try:
-                if is_termux():
-                    context, page = self._init_termux_context(p)
-                else:
-                    context, page = self._init_desktop_context(p)
+                context, page = launch_browser_context(p, self.config, stealth=False)
 
                 page.goto(TIKTOK_LOGIN_URL, wait_until="domcontentloaded")
                 self.reporter.info("Please log in to TikTok in browser")
@@ -175,14 +127,12 @@ class AuthManager:
                 self.reporter.clear_status()
                 self.reporter.warning("Login cancelled")
                 return 1
-            except Exception as e:
+            except (TtdlError, PlaywrightError, OSError) as e:
                 self.reporter.clear_status()
                 err_msg = str(e).splitlines()[0] if str(e) else "unknown error"
                 self.reporter.error("Login failed: %s", err_msg)
                 return 1
             finally:
                 if context:
-                    try:
+                    with contextlib.suppress(PlaywrightError):
                         context.close()
-                    except Exception:
-                        pass

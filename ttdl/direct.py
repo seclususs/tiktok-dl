@@ -1,23 +1,22 @@
-import json
 import re
 import time
 from pathlib import Path
 from typing import Any, Final
 
 import requests
-from bs4 import BeautifulSoup
 
 from ttdl.config import AppConfig
-from ttdl.downloader import MediaDownloader
+from ttdl.downloader import DownloadResult, MediaDownloader
+from ttdl.errors import DownloadError, InputError, ScraperError, TtdlError
 from ttdl.events import Reporter
 from ttdl.models import PostItem
-from ttdl.scraper import IMAGE_POST_MARKER, MusicalDownScraper
-from ttdl.utils import SNOWFLAKE_TIMESTAMP_SHIFT, extract_video_nodes
-
-DEFAULT_UA: Final[str] = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0"
+from ttdl.scraper import IMAGE_POST_MARKER, MediaScraper
+from ttdl.utils import (
+    DEFAULT_UA,
+    SNOWFLAKE_TIMESTAMP_SHIFT,
+    extract_hydration_nodes,
 )
+
 TIKTOK_ITEM_REGEX: Final[re.Pattern[str]] = re.compile(r"/(?:video|photo|story)/(\d+)")
 TIKTOK_USER_REGEX: Final[re.Pattern[str]] = re.compile(r"/@([^/]+)")
 RESOLVER_MAX_RETRIES: Final[int] = 3
@@ -28,7 +27,7 @@ RETRY_BACKOFF_SECONDS: Final[float] = 2.0
 def _extract_url_identifiers(final_url: str) -> tuple[str, str]:
     item_match = TIKTOK_ITEM_REGEX.search(final_url)
     if not item_match:
-        raise ValueError("Invalid TikTok URL format")
+        raise InputError("Invalid TikTok URL format")
 
     video_id = item_match.group(1)
     user_match = TIKTOK_USER_REGEX.search(final_url)
@@ -36,22 +35,8 @@ def _extract_url_identifiers(final_url: str) -> tuple[str, str]:
     return video_id, username
 
 
-def _extract_html_hydration(html: str) -> dict[str, dict[str, Any]]:
-    collection: dict[str, dict[str, Any]] = {}
-    soup = BeautifulSoup(html, "html.parser")
-    script_tag = soup.find(
-        "script", id="__UNIVERSAL_DATA_FOR_REHYDRATION__"
-    ) or soup.find("script", id="sigi-state")
-
-    if script_tag:
-        script_str = getattr(script_tag, "string", None)
-        if script_str:
-            try:
-                extract_video_nodes(json.loads(script_str.strip()), collection)
-            except Exception:
-                pass
-
-    return collection
+def _plural_photos(count: int) -> str:
+    return "1 photo" if count == 1 else f"{count} photos"
 
 
 class UrlResolver:
@@ -75,24 +60,28 @@ class UrlResolver:
                     final_url = resp.url
                     resp_text = resp.text
                     break
-                except Exception as e:
+                except requests.RequestException as e:
                     last_err = e
                     if attempt < RESOLVER_MAX_RETRIES:
                         time.sleep(RETRY_BACKOFF_SECONDS)
 
         if not final_url:
-            raise ValueError(
+            raise DownloadError(
                 f"Failed to resolve URL after {RESOLVER_MAX_RETRIES} attempts ({last_err})"
             )
 
         video_id, username = _extract_url_identifiers(final_url)
-        collection = _extract_html_hydration(resp_text)
+        collection: dict[str, dict[str, Any]] = {}
+        extract_hydration_nodes(resp_text, collection)
 
         create_time = 0
         post_type = "video"
         if video_id in collection:
             create_time = collection[video_id].get("createTime", 0)
             post_type = collection[video_id].get("post_type", "video")
+
+        if post_type == "video" and "/photo/" in final_url:
+            post_type = "photo"
 
         if not create_time and video_id.isdigit():
             create_time = int(video_id) >> SNOWFLAKE_TIMESTAMP_SHIFT
@@ -112,95 +101,232 @@ class DirectDownloader:
         self.reporter = reporter
         self.urls = urls
 
+    def _process_photo_item(
+        self,
+        data: dict[str, Any],
+        dl: MediaDownloader,
+        scraper: MediaScraper,
+    ) -> DownloadResult:
+        video_id = data["video_id"]
+        photos = scraper.fetch_photos(data["final_url"], video_id, data["createTime"])
+        if not photos:
+            raise ScraperError(f"No photo links found for {video_id}")
+
+        saved_photos = 0
+        skipped_photos = 0
+        failed_photos = 0
+        for ph in photos:
+            photo_result = dl.download_photo(ph)
+            if photo_result.status == "downloaded":
+                saved_photos += 1
+            elif photo_result.status == "skipped":
+                skipped_photos += 1
+            else:
+                failed_photos += 1
+
+        if failed_photos > 0:
+            if saved_photos > 0:
+                return DownloadResult(
+                    status="failed",
+                    reason=f"{saved_photos}/{len(photos)} photos saved, {failed_photos} failed",
+                )
+            return DownloadResult(
+                status="failed", reason=f"{failed_photos} photo(s) failed"
+            )
+
+        if saved_photos > 0:
+            label = _plural_photos(saved_photos)
+            detail = (
+                f"{label} ({skipped_photos} existed)" if skipped_photos > 0 else label
+            )
+            return DownloadResult(status="downloaded", detail=detail)
+
+        return DownloadResult(
+            status="skipped",
+            reason="exists",
+            detail=_plural_photos(skipped_photos),
+        )
+
+    def _process_video_item(
+        self,
+        data: dict[str, Any],
+        output_dir: Path,
+        dl: MediaDownloader,
+        scraper: MediaScraper,
+    ) -> DownloadResult:
+        pi = PostItem.create(
+            data["video_id"],
+            data["username"],
+            data["createTime"],
+            output_dir,
+            is_photo=False,
+        )
+        if pi.output_path.exists():
+            return DownloadResult(
+                status="skipped",
+                reason="exists",
+                detail=pi.output_path.name,
+            )
+
+        dl_url = scraper.fetch_download_link(data["final_url"])
+        if dl_url == IMAGE_POST_MARKER:
+            return self._process_photo_item(data, dl, scraper)
+
+        video_result = dl.download_and_process_video(pi, dl_url)
+
+        if video_result.status == "downloaded":
+            detail = (
+                f"{pi.output_path.name} ({video_result.detail})"
+                if video_result.detail
+                else pi.output_path.name
+            )
+            return DownloadResult(status="downloaded", detail=detail)
+
+        return video_result
+
     def _process_item_media(
         self,
         data: dict[str, Any],
         output_dir: Path,
         dl: MediaDownloader,
-        scraper: MusicalDownScraper,
-    ) -> None:
-        video_id = data["video_id"]
-        username = data["username"]
-        create_time = data["createTime"]
+        scraper: MediaScraper,
+    ) -> DownloadResult:
         post_type = data["post_type"]
-        final_url = data["final_url"]
 
         if post_type == "video":
-            pi = PostItem.create(
-                video_id,
-                username,
-                create_time,
-                output_dir,
-                is_photo=False,
-            )
-
-            if not pi.output_path.exists():
-                dl_url = scraper.fetch_musicaldown_link(final_url)
-                if dl_url == IMAGE_POST_MARKER:
-                    post_type = "photo"
-                else:
-                    dl.download_and_process_video(pi, dl_url)
-            else:
-                self.reporter.skip("Already exists: %s", pi.output_path.name)
+            return self._process_video_item(data, output_dir, dl, scraper)
 
         if post_type == "photo":
-            photos = scraper.fetch_musicaldown_photos(final_url, video_id, create_time)
-            if not photos:
-                raise ValueError(f"No photo links found for {video_id}")
-            for ph in photos:
-                dl.download_photo(ph)
+            return self._process_photo_item(data, dl, scraper)
+
+        return DownloadResult(status="skipped", reason="unsupported type")
+
+    def _report_item_outcome(self, item_result: DownloadResult) -> None:
+        if item_result.status == "downloaded":
+            self.reporter.success("Saved: %s", item_result.detail)
+
+        elif item_result.status == "skipped":
+            if item_result.reason == "exists" and item_result.detail:
+                self.reporter.skip("Exists: %s", item_result.detail)
+            else:
+                self.reporter.skip("Skipped: %s", item_result.reason)
+
+    def _resolve_target(self, url: str) -> dict[str, Any] | None:
+        self.reporter.set_status("Resolving URL")
+        try:
+            return UrlResolver(url).resolve()
+        except (TtdlError, requests.RequestException) as e:
+            self.reporter.clear_status()
+            self.reporter.error("Resolve failed: %s", str(e))
+            return None
+        finally:
+            self.reporter.clear_status()
+
+    def _download_item_with_retry(
+        self,
+        data: dict[str, Any],
+        output_dir: Path,
+        dl: MediaDownloader,
+        scraper: MediaScraper,
+    ) -> DownloadResult | None:
+        username = data["username"]
+        video_id = data["video_id"]
+
+        while True:
+            error_msg: str | None = None
+            item_result = DownloadResult(status="failed")
+
+            with self.reporter:
+                self.reporter.set_status(f"Downloading @{username} ({video_id})")
+                try:
+                    item_result = self._process_item_media(
+                        data, output_dir, dl, scraper
+                    )
+                except (TtdlError, requests.RequestException, OSError) as e:
+                    error_msg = str(e)
+                    item_result = DownloadResult(status="failed", reason=error_msg)
+                finally:
+                    self.reporter.clear_status()
+
+            if error_msg is not None:
+                self.reporter.error("Download failed: %s", error_msg)
+            elif item_result.status == "failed":
+                if item_result.reason and not item_result.reported:
+                    self.reporter.error("Failed: %s", item_result.reason)
+            else:
+                return item_result
+
+            if not self.reporter.ask_retry():
+                return None
+
+    def _report_final_summary(
+        self,
+        saved_count: int,
+        skipped_count: int,
+        failed_count: int,
+    ) -> int:
+        if failed_count > 0:
+            if saved_count > 0 or skipped_count > 0:
+                self.reporter.error(
+                    "Failed (%d saved, %d skipped, %d failed)",
+                    saved_count,
+                    skipped_count,
+                    failed_count,
+                )
+            return 1
+
+        if saved_count == 0 and skipped_count > 0:
+            self.reporter.skip("Nothing saved (%d skipped)", skipped_count)
+            return 0
+
+        if saved_count > 0 and skipped_count > 0:
+            self.reporter.success(
+                "Done (%d saved, %d skipped)", saved_count, skipped_count
+            )
+            return 0
+
+        if saved_count > 0:
+            if len(self.urls) > 1:
+                self.reporter.success("Done (%d saved)", saved_count)
+            else:
+                self.reporter.success("Done")
+            return 0
+
+        self.reporter.warning("Nothing saved")
+        return 0
 
     def execute(self) -> int:
-        overall_failed = False
+        saved_count = 0
+        skipped_count = 0
+        failed_count = 0
 
         for url in self.urls:
-            self.reporter.set_status("Resolving URL")
-            try:
-                resolver = UrlResolver(url)
-                data = resolver.resolve()
-            except Exception as e:
-                self.reporter.clear_status()
-                self.reporter.error("Resolve failed: %s", str(e))
-                overall_failed = True
+            data = self._resolve_target(url)
+            if data is None:
+                failed_count += 1
                 continue
-            finally:
-                self.reporter.clear_status()
 
             username = data["username"]
             video_id = data["video_id"]
-            self.reporter.info(
-                "@%s (%s) (%s)",
-                username,
-                data["post_type"],
-                video_id,
-            )
+            self.reporter.info("@%s (%s) (%s)", username, data["post_type"], video_id)
 
             output_dir = self.config.downloads_dir / username
             output_dir.mkdir(parents=True, exist_ok=True)
 
             dl = MediaDownloader(self.config, self.reporter)
-            scraper = MusicalDownScraper(self.config, output_dir, self.reporter)
+            scraper = MediaScraper(self.config, output_dir, self.reporter)
 
-            failed = True
-            while failed:
-                failed = False
-                with self.reporter:
-                    self.reporter.set_status(f"Downloading @{username} ({video_id})")
-                    try:
-                        self._process_item_media(data, output_dir, dl, scraper)
-                    except Exception as e:
-                        self.reporter.clear_status()
-                        self.reporter.error("Download failed: %s", str(e))
-                        failed = True
-                    finally:
-                        self.reporter.clear_status()
+            item_result = self._download_item_with_retry(data, output_dir, dl, scraper)
+            if item_result is None:
+                failed_count += 1
+                continue
 
-                if failed and not self.reporter.ask_retry():
-                    overall_failed = True
-                    break
+            self._report_item_outcome(item_result)
 
-        if overall_failed:
-            return 1
+            if item_result.status == "downloaded":
+                saved_count += 1
 
-        self.reporter.success("Done")
-        return 0
+            elif item_result.status == "skipped":
+                skipped_count += 1
+
+        return self._report_final_summary(saved_count, skipped_count, failed_count)

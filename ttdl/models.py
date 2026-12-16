@@ -4,6 +4,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Self
 
+from ttdl.errors import InputError
+
 DATE_FORMAT: Final[str] = "%Y-%m-%d"
 TIMESTAMP_FORMAT: Final[str] = "%Y%m%d_%H%M%S"
 START_TIME_COMPONENT: Final[tuple[int, int, int]] = (0, 0, 0)
@@ -61,7 +63,7 @@ class DateFilter:
 
             return cls(start_dt=start_dt, end_dt=end_dt)
         except (ValueError, IndexError) as err:
-            raise ValueError(f"Invalid date format: {date_input}") from err
+            raise InputError(f"Invalid date format: {date_input}") from err
 
 
 @dataclass

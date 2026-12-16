@@ -1,3 +1,5 @@
+import contextlib
+import http.client
 import importlib.util
 import json
 import os
@@ -6,7 +8,12 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import urllib.error
 import urllib.request
+from collections.abc import Sequence
+from importlib.metadata import (
+    PackageNotFoundError,
+)
 from importlib.metadata import (
     requires as get_package_requires,
 )
@@ -29,43 +36,48 @@ def _version_to_tuple(v: str) -> tuple[int, ...]:
     return tuple(int(x) for x in re.findall(r"\d+", v))
 
 
+def _parse_playwright_requirement(deps: Sequence[Any] | None) -> str | None:
+    if not deps:
+        return None
+
+    for dep in deps:
+        dep_str = str(dep).strip()
+        if not dep_str.startswith("playwright"):
+            continue
+
+        part = dep_str.split(";")[0].strip()
+        for op in (">=", "=="):
+            if op in part:
+                return str(part.split(op)[1].strip())
+
+    return None
+
+
 def _extract_target_playwright_version(pyproject_path: Path) -> str | None:
-    try:
-        deps = get_package_requires("ttdl")
-        if deps:
-            for dep in deps:
-                dep_str = str(dep).strip()
-                if dep_str.startswith("playwright"):
-                    part = dep_str.split(";")[0].strip()
-                    if ">=" in part:
-                        return str(part.split(">=")[1].strip())
-                    if "==" in part:
-                        return str(part.split("==")[1].strip())
-    except Exception:
-        pass
+    with contextlib.suppress(PackageNotFoundError, OSError):
+        ver = _parse_playwright_requirement(get_package_requires("ttdl"))
+        if ver:
+            return ver
 
     candidates = (
         pyproject_path,
         Path.cwd() / "pyproject.toml",
         Path.home() / "tiktok-dl" / "pyproject.toml",
     )
+
     for p in candidates:
         if not p.is_file():
             continue
-        try:
+
+        with contextlib.suppress(tomllib.TOMLDecodeError, OSError):
             with open(p, "rb") as f:
                 pdata = tomllib.load(f)
 
-            for dep in pdata.get("project", {}).get("dependencies", []):
-                dep_str = str(dep).strip()
-                if dep_str.startswith("playwright"):
-                    part = dep_str.split(";")[0].strip()
-                    if ">=" in part:
-                        return str(part.split(">=")[1].strip())
-                    if "==" in part:
-                        return str(part.split("==")[1].strip())
-        except Exception:
-            pass
+            ver = _parse_playwright_requirement(
+                pdata.get("project", {}).get("dependencies", [])
+            )
+            if ver:
+                return ver
 
     return None
 
@@ -101,10 +113,8 @@ def _download_and_install_wheel(
         check=False,
     )
     if os.path.exists(whl_name):
-        try:
+        with contextlib.suppress(OSError):
             os.remove(whl_name)
-        except OSError:
-            pass
 
     if res.returncode != 0:
         err_msg = (
@@ -130,51 +140,57 @@ def _report(reporter: Reporter | None, level: str, msg: str, *args: Any) -> None
             fn(msg, *args)
 
 
+def _resolve_playwright_update(
+    installed: str, target_version: str | None, reporter: Reporter | None
+) -> tuple[bool, str | None]:
+    resolved_target = target_version
+
+    if not resolved_target:
+        with contextlib.suppress(
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            ValueError,
+        ):
+            req = urllib.request.Request(PYPI_PLAYWRIGHT_URL)
+            with urllib.request.urlopen(req, timeout=10) as response:
+                pypi_data = json.loads(response.read().decode())
+
+            pypi_ver = str(pypi_data.get("info", {}).get("version", ""))
+            if pypi_ver:
+                resolved_target = pypi_ver
+
+    if resolved_target and _version_to_tuple(installed) < _version_to_tuple(
+        resolved_target
+    ):
+        _report(
+            reporter,
+            "info",
+            "PLAYWRIGHT_UPDATE mismatch (%s -> %s)",
+            installed,
+            resolved_target,
+        )
+        return True, resolved_target
+
+    return False, target_version
+
+
 def _ensure_playwright_installed(
     reporter: Reporter | None, target_version: str | None
 ) -> None:
     needs_install = False
     if importlib.util.find_spec("playwright") is None:
         needs_install = True
-
     else:
         try:
             installed = get_package_version("playwright")
-        except Exception:
+        except PackageNotFoundError:
             installed = ""
 
         if installed:
-            if target_version:
-                if _version_to_tuple(installed) < _version_to_tuple(target_version):
-                    _report(
-                        reporter,
-                        "info",
-                        "PLAYWRIGHT_UPDATE mismatch (%s -> %s)",
-                        installed,
-                        target_version,
-                    )
-                    needs_install = True
-            else:
-                try:
-                    req = urllib.request.Request(PYPI_PLAYWRIGHT_URL)
-                    with urllib.request.urlopen(req, timeout=10) as response:
-                        pypi_data = json.loads(response.read().decode())
-
-                    pypi_ver = str(pypi_data.get("info", {}).get("version", ""))
-                    if pypi_ver and _version_to_tuple(installed) < _version_to_tuple(
-                        pypi_ver
-                    ):
-                        target_version = pypi_ver
-                        _report(
-                            reporter,
-                            "info",
-                            "PLAYWRIGHT_UPDATE mismatch (%s -> %s)",
-                            installed,
-                            target_version,
-                        )
-                        needs_install = True
-                except Exception:
-                    pass
+            needs_install, target_version = _resolve_playwright_update(
+                installed, target_version, reporter
+            )
 
     if not needs_install:
         return
@@ -202,7 +218,13 @@ def _ensure_playwright_installed(
             sys.exit(1)
 
         _download_and_install_wheel(target_url, version_to_fetch, reporter)
-    except Exception as e:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+        KeyError,
+    ) as e:
         _report(reporter, "error", "Failed to install Playwright: %s", e)
         sys.exit(1)
 

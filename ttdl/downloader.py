@@ -1,24 +1,24 @@
+import contextlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import piexif
 import requests
 
 from ttdl.config import AppConfig
+from ttdl.errors import DownloadError
 from ttdl.events import Reporter
 from ttdl.models import PhotoMetadata, PostItem
+from ttdl.utils import DEFAULT_UA
 
 DEFAULT_REFERER: Final[str] = "https://musicaldown.com/"
-DEFAULT_USER_AGENT: Final[str] = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0"
-)
 SHIFTED_START_THRESHOLD: Final[float] = 0.110
 EXIF_DATETIME_FORMAT: Final[str] = "%Y:%m:%d %H:%M:%S"
 ISO_DATETIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
@@ -40,6 +40,23 @@ class VideoStreamInfo:
         return (self.start_time_s < 0.0) or (
             self.start_time_s >= SHIFTED_START_THRESHOLD
         )
+
+
+@dataclass(frozen=True)
+class DownloadResult:
+    status: Literal["downloaded", "skipped", "failed"]
+    reason: str = ""
+    detail: str = ""
+    reported: bool = False
+
+
+def _parse_content_length(header_val: str | None) -> int:
+    if not header_val:
+        return 0
+    try:
+        return max(0, int(header_val.strip()))
+    except ValueError:
+        return 0
 
 
 def _probe_video_file(path: Path) -> VideoStreamInfo:
@@ -64,7 +81,7 @@ def _probe_video_file(path: Path) -> VideoStreamInfo:
     probe_data = json.loads(probe_out)
     streams = probe_data.get("streams")
     if not streams:
-        raise ValueError("No video stream found")
+        raise DownloadError("No video stream found")
 
     stream_info = streams[0]
     width = int(stream_info.get("width", 0))
@@ -131,7 +148,7 @@ def _build_ffmpeg_encode_cmd(source: Path, target: Path, iso_time: str) -> list[
 
 
 def _inject_exif_datetime(photo_path: Path, datetime_obj: datetime) -> None:
-    try:
+    with contextlib.suppress(OSError, ValueError, TypeError, struct.error):
         exif_dict = piexif.load(str(photo_path))
         local_dt = datetime_obj.astimezone()
         exif_time = local_dt.strftime(EXIF_DATETIME_FORMAT).encode("utf-8")
@@ -142,15 +159,18 @@ def _inject_exif_datetime(photo_path: Path, datetime_obj: datetime) -> None:
 
         exif_bytes = piexif.dump(exif_dict)
         piexif.insert(exif_bytes, str(photo_path))
-    except Exception:
-        pass
 
 
 def _apply_file_timestamp(path: Path, timestamp: int) -> None:
-    try:
+    with contextlib.suppress(OSError):
         os.utime(path, (timestamp, timestamp))
-    except OSError:
-        pass
+
+
+def _cleanup_paths(*paths: Path) -> None:
+    for p in paths:
+        if p.exists():
+            with contextlib.suppress(OSError):
+                p.unlink()
 
 
 class MediaDownloader:
@@ -179,15 +199,42 @@ class MediaDownloader:
 
         return True
 
+    def _attempt_file_transfer(
+        self,
+        url: str,
+        dest: Path,
+        temp_dest: Path,
+        headers: dict[str, str],
+        max_size: int | None,
+    ) -> Literal["ok", "too_large"]:
+        with requests.get(
+            url,
+            stream=True,
+            headers=headers,
+            timeout=self.config.download_timeout,
+        ) as resp:
+            resp.raise_for_status()
+
+            total = _parse_content_length(resp.headers.get("content-length"))
+            if max_size and total > max_size:
+                return "too_large"
+
+            if not self._stream_response_to_file(resp, temp_dest, max_size):
+                _cleanup_paths(temp_dest)
+                return "too_large"
+
+            temp_dest.replace(dest)
+            return "ok"
+
     def _download_file(
         self,
         url: str,
         dest: Path,
         label: str,
         max_size: int | None = None,
-    ) -> bool:
+    ) -> Literal["ok", "too_large", "failed"]:
         headers = {
-            "User-Agent": DEFAULT_USER_AGENT,
+            "User-Agent": DEFAULT_UA,
             "Referer": DEFAULT_REFERER,
         }
         temp_dest = dest.with_suffix(dest.suffix + ".download")
@@ -195,26 +242,9 @@ class MediaDownloader:
         try:
             for attempt in range(1, self.config.download_max_retries + 1):
                 try:
-                    with requests.get(
-                        url,
-                        stream=True,
-                        headers=headers,
-                        timeout=self.config.download_timeout,
-                    ) as resp:
-                        resp.raise_for_status()
-
-                        total = int(resp.headers.get("content-length", "0"))
-                        if max_size and total > max_size:
-                            return False
-
-                        ok = self._stream_response_to_file(resp, temp_dest, max_size)
-                        if not ok:
-                            if temp_dest.exists():
-                                temp_dest.unlink()
-                            return False
-
-                        temp_dest.rename(dest)
-                        return True
+                    return self._attempt_file_transfer(
+                        url, dest, temp_dest, headers, max_size
+                    )
                 except (
                     requests.exceptions.Timeout,
                     requests.exceptions.ConnectionError,
@@ -226,29 +256,17 @@ class MediaDownloader:
                         self.config.download_max_retries,
                         label,
                     )
-
-                    if temp_dest.exists():
-                        temp_dest.unlink()
-
-                    if dest.exists():
-                        dest.unlink()
+                    _cleanup_paths(temp_dest, dest)
 
                     if attempt == self.config.download_max_retries:
                         self.reporter.error("Failed %s (max retries reached)", label)
-                        return False
+                        return "failed"
         finally:
-            if temp_dest.exists():
-                try:
-                    temp_dest.unlink()
-                except Exception:
-                    pass
+            _cleanup_paths(temp_dest)
 
-        return False
+        return "failed"
 
-    def _execute_ffmpeg_process(
-        self,
-        cmd: list[str],
-    ) -> None:
+    def _execute_ffmpeg_process(self, cmd: list[str]) -> None:
         subprocess.run(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -256,125 +274,148 @@ class MediaDownloader:
             check=True,
         )
 
+    def _validate_and_probe_video(
+        self, temp_raw: Path, video_id: str
+    ) -> VideoStreamInfo | DownloadResult:
+        if temp_raw.stat().st_size < self.config.min_file_size_bytes:
+            return DownloadResult(
+                status="skipped",
+                reason=f"too small (<{self.config.min_file_size})",
+            )
+
+        try:
+            info = _probe_video_file(temp_raw)
+        except subprocess.CalledProcessError:
+            self.reporter.error("Corrupt video file: %s", video_id)
+            return DownloadResult(
+                status="failed", reason="corrupt video", reported=True
+            )
+        except (DownloadError, IndexError, ValueError, TypeError):
+            return DownloadResult(status="skipped", reason="invalid stream")
+
+        if info.min_dimension < self.config.min_video_height:
+            return DownloadResult(
+                status="skipped",
+                reason=f"res {info.min_dimension}p < {self.config.min_video_height}p",
+            )
+
+        return info
+
+    def _process_video_file(
+        self,
+        temp_raw: Path,
+        temp_proc: Path,
+        metadata: PostItem,
+        info: VideoStreamInfo,
+    ) -> None:
+        iso_time = metadata.datetime_obj.strftime(ISO_DATETIME_FORMAT)
+        if not info.is_shifted:
+            cmd = _build_ffmpeg_copy_cmd(temp_raw, temp_proc, iso_time)
+        else:
+            cmd = _build_ffmpeg_encode_cmd(temp_raw, temp_proc, iso_time)
+
+        self._execute_ffmpeg_process(cmd)
+        shutil.move(temp_proc, metadata.output_path)
+        _apply_file_timestamp(metadata.output_path, metadata.create_time)
+
     def download_and_process_video(
         self,
         metadata: PostItem,
         download_url: str,
-    ) -> None:
+    ) -> DownloadResult:
         temp_raw = self.tmp_dir / f"temp_raw_{metadata.video_id}.mp4"
         temp_proc = self.tmp_dir / f"temp_proc_{metadata.video_id}.mp4"
 
         try:
-            ok = self._download_file(
+            transfer_status = self._download_file(
                 download_url,
                 temp_raw,
                 metadata.video_id,
                 max_size=self.config.max_file_size_bytes,
             )
-            if not ok:
-                return
-
-            actual_size = temp_raw.stat().st_size
-            if actual_size < self.config.min_file_size_bytes:
-                self.reporter.warning(
-                    "Skipped %s (file too small)",
-                    metadata.video_id,
+            if transfer_status == "too_large":
+                return DownloadResult(
+                    status="skipped",
+                    reason=f"size > {self.config.max_file_size}",
                 )
-                return
-
-            try:
-                info = _probe_video_file(temp_raw)
-            except subprocess.CalledProcessError:
-                self.reporter.error("Corrupt video file: %s", metadata.video_id)
-                return
-            except (
-                json.JSONDecodeError,
-                IndexError,
-                ValueError,
-                TypeError,
-            ) as e:
-                self.reporter.warning(
-                    "Skipped %s (stream error: %s)",
-                    metadata.video_id,
-                    str(e),
+            if transfer_status == "failed":
+                return DownloadResult(
+                    status="failed", reason="download failed", reported=True
                 )
-                return
 
-            if info.min_dimension < self.config.min_video_height:
-                return
+            probe_or_result = self._validate_and_probe_video(
+                temp_raw, metadata.video_id
+            )
+            if isinstance(probe_or_result, DownloadResult):
+                return probe_or_result
 
-            iso_time = metadata.datetime_obj.strftime(ISO_DATETIME_FORMAT)
-            if not info.is_shifted:
-                cmd = _build_ffmpeg_copy_cmd(temp_raw, temp_proc, iso_time)
-            else:
-                cmd = _build_ffmpeg_encode_cmd(temp_raw, temp_proc, iso_time)
-
-            self._execute_ffmpeg_process(cmd)
-            shutil.move(temp_proc, metadata.output_path)
-            _apply_file_timestamp(metadata.output_path, metadata.create_time)
+            self._process_video_file(temp_raw, temp_proc, metadata, probe_or_result)
+            return DownloadResult(
+                status="downloaded", detail=f"{probe_or_result.min_dimension}p"
+            )
         except subprocess.CalledProcessError:
             self.reporter.error("FFmpeg error: %s", metadata.video_id)
-        except Exception as e:
+            return DownloadResult(status="failed", reason="ffmpeg error", reported=True)
+        except (
+            DownloadError,
+            requests.RequestException,
+            subprocess.SubprocessError,
+            OSError,
+        ) as e:
             self.reporter.error(
                 "Download error %s: %s",
                 metadata.video_id,
                 str(e).split("\n")[0],
             )
+            return DownloadResult(
+                status="failed", reason="download error", reported=True
+            )
         finally:
-            for p in (temp_raw, temp_proc):
-                if p.exists():
-                    try:
-                        p.unlink()
-                    except Exception:
-                        pass
+            _cleanup_paths(temp_raw, temp_proc)
 
-    def download_photo(self, photo: PhotoMetadata) -> bool:
+    def download_photo(self, photo: PhotoMetadata) -> DownloadResult:
         if photo.output_path.exists():
-            return False
+            return DownloadResult(status="skipped", reason="exists")
 
-        ok = self._download_file(
-            photo.download_url,
-            photo.output_path,
-            f"{photo.post_id}_s{photo.slide_index}",
-        )
+        try:
+            transfer_status = self._download_file(
+                photo.download_url,
+                photo.output_path,
+                f"{photo.post_id}_s{photo.slide_index}",
+            )
+            if transfer_status == "ok" and photo.output_path.exists():
+                _inject_exif_datetime(photo.output_path, photo.datetime_obj)
+                _apply_file_timestamp(photo.output_path, photo.create_time)
+                return DownloadResult(status="downloaded")
 
-        if ok and photo.output_path.exists():
-            _inject_exif_datetime(photo.output_path, photo.datetime_obj)
-            _apply_file_timestamp(photo.output_path, photo.create_time)
-            return True
-
-        return False
+            return DownloadResult(
+                status="failed", reason="download failed", reported=True
+            )
+        except (DownloadError, requests.RequestException, OSError) as e:
+            self.reporter.error(
+                "Photo error %s_s%d: %s",
+                photo.post_id,
+                photo.slide_index,
+                str(e).split("\n")[0],
+            )
+            return DownloadResult(
+                status="failed", reason="download error", reported=True
+            )
 
     def purge_low_res(self, output_dir: Path) -> None:
         candidates: list[tuple[Path, int, int]] = []
 
         for mp4 in output_dir.glob("*.mp4"):
-            try:
-                probe_out = subprocess.check_output(
-                    [
-                        "ffprobe",
-                        "-v",
-                        "error",
-                        "-select_streams",
-                        "v:0",
-                        "-show_entries",
-                        "stream=width,height",
-                        "-of",
-                        "csv=p=0:s=x",
-                        str(mp4),
-                    ],
-                    stderr=subprocess.DEVNULL,
-                )
-
-                dims_str = probe_out.decode("utf-8").strip()
-                if dims_str and "x" in dims_str:
-                    dims_parts = [p for p in dims_str.split("x") if p.strip()]
-                    if len(dims_parts) >= 2:
-                        w, h = int(dims_parts[0]), int(dims_parts[1])
-                        if min(w, h) < self.config.min_video_height:
-                            candidates.append((mp4, w, h))
-            except Exception:
-                pass
+            with contextlib.suppress(
+                DownloadError,
+                subprocess.SubprocessError,
+                ValueError,
+                TypeError,
+                OSError,
+            ):
+                info = _probe_video_file(mp4)
+                if info.min_dimension < self.config.min_video_height:
+                    candidates.append((mp4, info.width, info.height))
 
         if not candidates:
             return
@@ -393,7 +434,7 @@ class MediaDownloader:
                 self.reporter.info("Purged %s (%dx%d)", mp4.name, width, height)
                 mp4.unlink()
                 removed += 1
-            except Exception as e:
+            except OSError as e:
                 self.reporter.error("Failed to purge %s: %s", mp4.name, e)
 
         self.reporter.success("Purged %d files", removed)

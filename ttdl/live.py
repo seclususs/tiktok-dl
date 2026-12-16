@@ -1,3 +1,5 @@
+import contextlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -5,11 +7,13 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Final, cast
 
 from ttdl.config import AppConfig
+from ttdl.errors import LiveStreamError
 from ttdl.events import Reporter
 from ttdl.models import TIMESTAMP_FORMAT, timestamp_to_utc
 
@@ -99,16 +103,28 @@ def _extract_sdk_candidates(sdk_str: str) -> list[dict[str, Any]]:
 
     try:
         parsed = json.loads(sdk_str)
+        if not isinstance(parsed, dict):
+            return candidates
         data_map = parsed.get("data", {})
+        if not isinstance(data_map, dict):
+            return candidates
 
         for q_name, q_val in data_map.items():
+            if not isinstance(q_val, dict):
+                continue
+
             main = q_val.get("main", {})
+            if not isinstance(main, dict):
+                continue
+
             flv_url = main.get("flv")
             hls_url = main.get("hls")
             sdk_params_str = main.get("sdk_params") or "{}"
             try:
                 sdk_params = json.loads(sdk_params_str)
-            except Exception:
+                if not isinstance(sdk_params, dict):
+                    sdk_params = {}
+            except (ValueError, TypeError):
                 sdk_params = {}
 
             vbitrate = int(sdk_params.get("vbitrate", 0))
@@ -129,7 +145,7 @@ def _extract_sdk_candidates(sdk_str: str) -> list[dict[str, Any]]:
                         "format": "flv" if target_url == flv_url else "m3u8",
                     }
                 )
-    except Exception:
+    except (ValueError, TypeError):
         pass
 
     return candidates
@@ -196,7 +212,7 @@ def _select_highest_quality_stream(
     candidates.extend(_extract_flv_candidates(stream_url_data.get("flv_pull_url")))
     candidates.extend(_extract_direct_candidates(stream_url_data))
     if not candidates:
-        raise ValueError("No stream URLs found in live metadata")
+        raise LiveStreamError("No stream URLs found in live metadata")
 
     candidates.sort(key=lambda c: (c["tier"], c["pixels"], c["vbitrate"]), reverse=True)
     best = candidates[0]
@@ -224,7 +240,13 @@ class LiveDownloader:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 return cast(dict[str, Any], data) if isinstance(data, dict) else {}
-        except Exception as e:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            ValueError,
+            subprocess.SubprocessError,
+        ) as e:
             curl_bin = shutil.which("curl")
             if curl_bin:
                 cmd = [curl_bin, "-s", url]
@@ -233,13 +255,11 @@ class LiveDownloader:
 
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
                 if res.returncode == 0 and res.stdout.strip():
-                    try:
+                    with contextlib.suppress(ValueError, TypeError):
                         data = json.loads(res.stdout)
                         if isinstance(data, dict):
                             return cast(dict[str, Any], data)
-                    except Exception:
-                        pass
-            raise e
+            raise LiveStreamError(f"Request failed: {e}") from e
 
     def _check_live_status(self) -> tuple[bool, str | None]:
         url = f"{TIKTOK_ROOM_API}?aid=1988&sourceType=54&uniqueId={self.target}"
@@ -269,41 +289,37 @@ class LiveDownloader:
 
         return None
 
+    def _parse_cookie_lines(self, target_file: Path) -> str | None:
+        pairs: list[str] = []
+        for line in target_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if "\t" in stripped:
+                parts = stripped.split("\t")
+                if len(parts) >= 7:
+                    pairs.append(f"{parts[5]}={parts[6]}")
+
+            elif "=" in stripped:
+                pairs.append(stripped)
+
+        return "; ".join(pairs) if pairs else None
+
     def _load_cookie_header(self, cookie_file: Path | None = None) -> str | None:
         target_file = cookie_file or self._find_cookies_file()
         if not target_file:
             return None
 
-        try:
+        with contextlib.suppress(OSError, ValueError):
             cj = http.cookiejar.MozillaCookieJar(target_file)
             cj.load(ignore_discard=True, ignore_expires=True)
             cookies_dict = {c.name: c.value for c in cj}
             if cookies_dict:
                 return "; ".join(f"{k}={v}" for k, v in cookies_dict.items())
-        except Exception:
-            pass
 
-        try:
-            lines = target_file.read_text(encoding="utf-8").splitlines()
-            pairs = []
-
-            for line in lines:
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
-                    continue
-
-                if "\t" in stripped:
-                    parts = stripped.split("\t")
-                    if len(parts) >= 7:
-                        pairs.append(f"{parts[5]}={parts[6]}")
-
-                elif "=" in stripped:
-                    pairs.append(stripped)
-
-            if pairs:
-                return "; ".join(pairs)
-        except Exception:
-            pass
+        with contextlib.suppress(OSError, ValueError):
+            return self._parse_cookie_lines(target_file)
 
         return None
 
@@ -322,14 +338,14 @@ class LiveDownloader:
         data = self._fetch_json(url, headers)
         status_code = data.get("status_code", 0)
         if status_code == WAF_RESTRICTED_CODE:
-            raise RuntimeError(
+            raise LiveStreamError(
                 f"Session restricted by WAF ({WAF_RESTRICTED_CODE}). Run 'ttdl login' to authenticate"
             )
 
         room_data = data.get("data", {})
         stream_url = room_data.get("stream_url")
         if not stream_url:
-            raise RuntimeError("Unable to extract stream_url from live metadata")
+            raise LiveStreamError("Unable to extract stream_url from live metadata")
 
         return _select_highest_quality_stream(stream_url)
 
@@ -352,7 +368,7 @@ class LiveDownloader:
             str(final_file),
         ]
 
-        try:
+        with contextlib.suppress(subprocess.SubprocessError, OSError):
             res = subprocess.run(
                 remux_cmd,
                 stdout=subprocess.DEVNULL,
@@ -365,13 +381,107 @@ class LiveDownloader:
             ):
                 raw_file.unlink(missing_ok=True)
                 return
-        except Exception:
-            pass
-        finally:
-            self.reporter.clear_status()
+        self.reporter.clear_status()
 
         if raw_file.exists():
             raw_file.replace(final_file)
+
+    def _read_last_ffmpeg_error(self, err_log: Path) -> str:
+        if not err_log.exists():
+            return ""
+        with contextlib.suppress(OSError):
+            lines = [
+                ln.strip()
+                for ln in err_log.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
+                if ln.strip()
+            ]
+            if lines:
+                return f": {lines[-1]}"
+        return ""
+
+    def _stop_recording_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        if not proc or proc.poll() is not None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.write(b"q")
+                proc.stdin.flush()
+            proc.wait(timeout=3)
+        except (subprocess.SubprocessError, OSError, ValueError):
+            proc.terminate()
+
+    def _record_live_stream(
+        self,
+        cmd: list[str],
+        tracker: "_SizeTracker",
+        raw_file: Path,
+        out_file: Path,
+        err_log: Path,
+    ) -> int:
+        proc: subprocess.Popen[bytes] | None = None
+
+        try:
+            with (
+                self.reporter,
+                open(err_log, "w+", encoding="utf-8", errors="replace") as err_file,
+            ):
+                tracker.start()
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                )
+                proc.wait()
+
+            tracker.stop()
+
+            if proc.returncode != 0 and (
+                not raw_file.exists() or raw_file.stat().st_size == 0
+            ):
+                if raw_file.exists():
+                    raw_file.unlink(missing_ok=True)
+
+                err_detail = self._read_last_ffmpeg_error(err_log)
+                self.reporter.error("FFmpeg recording failed%s", err_detail)
+                return 1
+
+            self._finalize_recording(raw_file, out_file)
+            if out_file.exists():
+                self.reporter.success("Live stream complete: %s", out_file.name)
+            else:
+                self.reporter.warning("Stream ended (no data recorded)")
+
+            return 0
+        except KeyboardInterrupt:
+            tracker.stop()
+            self.reporter.clear_status()
+            self._stop_recording_proc(proc)
+            self._finalize_recording(raw_file, out_file)
+
+            if out_file.exists():
+                self.reporter.warning("Live stream interrupted: %s", out_file.name)
+            else:
+                self.reporter.warning("Stream interrupt (no data recorded)")
+
+            return 0
+        except (LiveStreamError, subprocess.SubprocessError, OSError) as e:
+            tracker.stop()
+            self.reporter.clear_status()
+
+            if raw_file.exists() and not out_file.exists():
+                self._finalize_recording(raw_file, out_file)
+
+            self.reporter.error("Recording error: %s", str(e))
+            return 1
+        finally:
+            tracker.stop()
+            self.reporter.clear_status()
+            if err_log.exists():
+                with contextlib.suppress(OSError):
+                    err_log.unlink()
 
     def execute(self) -> int:
         self.reporter.info("@%s (live)", self.target)
@@ -379,7 +489,7 @@ class LiveDownloader:
 
         try:
             is_live, room_id = self._check_live_status()
-        except Exception as e:
+        except (LiveStreamError, OSError, http.client.HTTPException, ValueError) as e:
             self.reporter.error("Live status check failed: %s", str(e))
             return 1
 
@@ -399,7 +509,7 @@ class LiveDownloader:
             stream_url, q_name, q_details = self._resolve_stream_url(
                 room_id, cookie_header
             )
-        except Exception as e:
+        except (LiveStreamError, OSError, http.client.HTTPException, ValueError) as e:
             self.reporter.error("Stream resolve failed: %s", str(e))
             return 1
 
@@ -435,93 +545,8 @@ class LiveDownloader:
         ]
 
         self.reporter.info("Recording to %s", out_file.name)
-        proc: subprocess.Popen[bytes] | None = None
-
         err_log = self.config.tmp_dir / f"ffmpeg_live_{timestamp}.log"
-        err_file = None
-
-        try:
-            with self.reporter:
-                tracker.start()
-                err_file = open(err_log, "w+", encoding="utf-8", errors="replace")
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=err_file,
-                )
-                proc.wait()
-
-            tracker.stop()
-
-            if proc.returncode != 0 and (
-                not raw_file.exists() or raw_file.stat().st_size == 0
-            ):
-                if raw_file.exists():
-                    raw_file.unlink(missing_ok=True)
-
-                err_detail = ""
-                if err_log.exists():
-                    try:
-                        lines = [
-                            ln.strip()
-                            for ln in err_log.read_text(
-                                encoding="utf-8", errors="replace"
-                            ).splitlines()
-                            if ln.strip()
-                        ]
-                        if lines:
-                            err_detail = f": {lines[-1]}"
-                    except Exception:
-                        pass
-
-                self.reporter.error("FFmpeg recording failed%s", err_detail)
-                return 1
-
-            self._finalize_recording(raw_file, out_file)
-            if out_file.exists():
-                self.reporter.success("Live stream complete: %s", out_file.name)
-            else:
-                self.reporter.warning("Stream ended (no data recorded)")
-            return 0
-        except KeyboardInterrupt:
-            tracker.stop()
-            self.reporter.clear_status()
-            if proc and proc.poll() is None:
-                try:
-                    if proc.stdin:
-                        proc.stdin.write(b"q")
-                        proc.stdin.flush()
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.terminate()
-
-            self._finalize_recording(raw_file, out_file)
-            if out_file.exists():
-                self.reporter.warning("Live stream interrupted: %s", out_file.name)
-            else:
-                self.reporter.warning("Stream interrupt (no data recorded)")
-            return 0
-        except Exception as e:
-            tracker.stop()
-            self.reporter.clear_status()
-            if raw_file.exists() and not out_file.exists():
-                self._finalize_recording(raw_file, out_file)
-            self.reporter.error("Recording error: %s", str(e))
-            return 1
-        finally:
-            tracker.stop()
-            self.reporter.clear_status()
-            if err_file and not err_file.closed:
-                try:
-                    err_file.close()
-                except Exception:
-                    pass
-            if err_log.exists():
-                try:
-                    err_log.unlink()
-                except Exception:
-                    pass
+        return self._record_live_stream(cmd, tracker, raw_file, out_file, err_log)
 
 
 class _SizeTracker:
@@ -565,7 +590,7 @@ class _SizeTracker:
 
                     latest = max(items, key=os.path.getmtime)
                     b = os.path.getsize(latest)
-            except Exception:
+            except OSError:
                 continue
 
             now = time.time()

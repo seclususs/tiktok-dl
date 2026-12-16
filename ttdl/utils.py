@@ -1,7 +1,15 @@
+import contextlib
+import json
 import os
 from collections.abc import Sequence
 from typing import Any, Final
 
+from bs4 import BeautifulSoup
+
+DEFAULT_UA: Final[str] = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0"
+)
 SNOWFLAKE_TIMESTAMP_SHIFT: Final[int] = 32
 MIN_TIKTOK_ID_LENGTH: Final[int] = 15
 ID_KEYS: Final[tuple[str, ...]] = ("id", "item_id", "video_id")
@@ -154,3 +162,38 @@ def extract_video_nodes(
 
     for value in node.values():
         extract_video_nodes(value, collection, target_username)
+
+
+def extract_hydration_nodes(
+    source: BeautifulSoup | str,
+    collection: dict[str, dict[str, Any]],
+    *,
+    target_username: str | None = None,
+    prefer_user_scope: bool = False,
+) -> None:
+    soup = (
+        source
+        if isinstance(source, BeautifulSoup)
+        else BeautifulSoup(source, "html.parser")
+    )
+
+    script_tag = soup.find(
+        "script", id="__UNIVERSAL_DATA_FOR_REHYDRATION__"
+    ) or soup.find("script", id="sigi-state")
+    if not script_tag:
+        return
+
+    script_str = getattr(script_tag, "string", None)
+    if not script_str:
+        return
+
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        raw_data = json.loads(script_str.strip())
+        data_to_extract = raw_data
+
+        if prefer_user_scope and isinstance(raw_data, dict):
+            user_scope = raw_data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail")
+            if user_scope:
+                data_to_extract = user_scope
+
+        extract_video_nodes(data_to_extract, collection, target_username)

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import re
 from datetime import UTC, datetime
@@ -5,11 +6,13 @@ from typing import Any, Final
 
 from bs4 import BeautifulSoup
 from playwright.sync_api import BrowserContext, Page
+from playwright.sync_api import Error as PlaywrightError
 
 from ttdl.browser import collect_video_links, count_video_links, is_page_blocked
 from ttdl.config import AppConfig
+from ttdl.errors import BrowserError
 from ttdl.events import Reporter
-from ttdl.utils import SNOWFLAKE_TIMESTAMP_SHIFT, extract_video_nodes
+from ttdl.utils import SNOWFLAKE_TIMESTAMP_SHIFT, extract_hydration_nodes
 
 API_IGNORE_PATTERNS: Final[tuple[str, ...]] = (
     "/recommend/",
@@ -128,12 +131,37 @@ class ProfileExtractor:
     def _is_target(self, author_name: str | None) -> bool:
         return _is_target_author(author_name, self.target_username)
 
+    def _merge_api_item(
+        self,
+        item: dict[str, Any],
+        videos_dict: dict[str, dict[str, Any]],
+    ) -> None:
+        parsed = _parse_api_item_data(item, self.target_username)
+        if not parsed:
+            return
+
+        vid_id, record = parsed
+        if vid_id not in videos_dict:
+            videos_dict[vid_id] = record
+            return
+
+        existing = videos_dict[vid_id]
+
+        if record["createTime"]:
+            existing["createTime"] = record["createTime"]
+
+        if record["author"]:
+            existing["author"] = record["author"]
+
+        existing["post_type"] = record["post_type"]
+        existing["duration"] = record["duration"]
+
     def _handle_api_response(
         self,
         response: Any,
         videos_dict: dict[str, dict[str, Any]],
     ) -> None:
-        try:
+        with contextlib.suppress(PlaywrightError, ValueError, TypeError):
             url: str = response.url
             if any(ign in url for ign in API_IGNORE_PATTERNS):
                 return
@@ -143,31 +171,8 @@ class ProfileExtractor:
                 return
 
             data = json.loads(response.body())
-            items = _extract_items_from_api_payload(data)
-            if not items:
-                return
-
-            added_count = 0
-            for item in items:
-                parsed = _parse_api_item_data(item, self.target_username)
-                if not parsed:
-                    continue
-
-                vid_id, record = parsed
-                if vid_id in videos_dict:
-                    if record["createTime"]:
-                        videos_dict[vid_id]["createTime"] = record["createTime"]
-
-                    if record["author"]:
-                        videos_dict[vid_id]["author"] = record["author"]
-
-                    videos_dict[vid_id]["post_type"] = record["post_type"]
-                    videos_dict[vid_id]["duration"] = record["duration"]
-                else:
-                    videos_dict[vid_id] = record
-                    added_count += 1
-        except Exception:
-            pass
+            for item in _extract_items_from_api_payload(data):
+                self._merge_api_item(item, videos_dict)
 
     def _wait_for_manual_intervention(
         self,
@@ -192,6 +197,44 @@ class ProfileExtractor:
                 total_s = self.config.manual_wait_rounds * interval_s
                 self.reporter.info("Waiting: %ds / %ds", elapsed_s, total_s)
 
+    def _collect_visible_links(
+        self,
+        page: Page,
+        videos_dict: dict[str, dict[str, Any]],
+        cached_ids: set[str],
+        consecutive_known: int,
+    ) -> tuple[bool, int]:
+        for vl in collect_video_links(page, self.target_username):
+            author = vl.get("author", "")
+            if author and not self._is_target(author):
+                continue
+
+            vid_id = vl["videoId"]
+            if vid_id not in videos_dict:
+                videos_dict[vid_id] = {
+                    "id": vid_id,
+                    "author": vl["author"],
+                    "createTime": (
+                        int(vid_id) >> SNOWFLAKE_TIMESTAMP_SHIFT
+                        if vid_id.isdigit()
+                        else int(datetime.now(UTC).timestamp())
+                    ),
+                    "post_type": None,
+                    "duration": 0,
+                }
+                if not self.force:
+                    consecutive_known = 0
+
+            elif vid_id in cached_ids and not self.force:
+                consecutive_known += 1
+                if consecutive_known >= CONSECUTIVE_KNOWN_THRESHOLD:
+                    return True, consecutive_known
+
+            elif not self.force:
+                consecutive_known = 0
+
+        return False, consecutive_known
+
     def _scroll_and_collect(
         self,
         page: Page,
@@ -200,6 +243,7 @@ class ProfileExtractor:
     ) -> None:
         stale = 0
         round_num = 0
+        consecutive_known = 0
 
         try:
             while True:
@@ -208,48 +252,17 @@ class ProfileExtractor:
                     f"Collecting @{self.target_username} posts: {len(videos_dict)} found (scroll {round_num})"
                 )
                 prev = len(videos_dict)
+
                 page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                 page.wait_for_timeout(self.config.scroll_wait_ms)
 
-                consecutive_known = 0
-                smart_stop = False
-
-                for vl in collect_video_links(page, self.target_username):
-                    author = vl.get("author", "")
-                    if author and not self._is_target(author):
-                        continue
-
-                    vid_id = vl["videoId"]
-                    if vid_id not in videos_dict:
-                        videos_dict[vid_id] = {
-                            "id": vid_id,
-                            "author": vl["author"],
-                            "createTime": (
-                                int(vid_id) >> SNOWFLAKE_TIMESTAMP_SHIFT
-                                if vid_id.isdigit()
-                                else int(datetime.now(UTC).timestamp())
-                            ),
-                            "post_type": None,
-                            "duration": 0,
-                        }
-                        if not self.force:
-                            consecutive_known = 0
-
-                    elif vid_id in cached_ids and not self.force:
-                        consecutive_known += 1
-                        if consecutive_known >= CONSECUTIVE_KNOWN_THRESHOLD:
-                            smart_stop = True
-                            break
-
-                    elif not self.force:
-                        consecutive_known = 0
-
+                smart_stop, consecutive_known = self._collect_visible_links(
+                    page, videos_dict, cached_ids, consecutive_known
+                )
                 if smart_stop:
                     break
 
-                delta = len(videos_dict) - prev
-
-                if delta == 0:
+                if len(videos_dict) == prev:
                     stale += 1
                     if stale >= self.config.max_stale_scrolls:
                         break
@@ -290,27 +303,12 @@ class ProfileExtractor:
                         "duration": 0,
                     }
 
-        script_tag = soup.find(
-            "script", id="__UNIVERSAL_DATA_FOR_REHYDRATION__"
-        ) or soup.find("script", id="sigi-state")
-        if script_tag:
-            script_text = getattr(script_tag, "string", None)
-            if script_text:
-                try:
-                    raw_data = json.loads(script_text.strip())
-                    user_scope = (
-                        raw_data.get("__DEFAULT_SCOPE__", {}).get("webapp.user-detail")
-                        if isinstance(raw_data, dict)
-                        else None
-                    )
-                    data_to_extract = user_scope if user_scope else raw_data
-                    extract_video_nodes(
-                        data_to_extract,
-                        videos_dict,
-                        self.target_username,
-                    )
-                except Exception:
-                    pass
+        extract_hydration_nodes(
+            soup,
+            videos_dict,
+            target_username=self.target_username,
+            prefer_user_scope=True,
+        )
 
     def _navigate_profile(self, page: Page, profile_url: str) -> None:
         try:
@@ -319,7 +317,7 @@ class ProfileExtractor:
                 wait_until="domcontentloaded",
                 timeout=GOTO_TIMEOUT_MS,
             )
-        except Exception as e:
+        except PlaywrightError as e:
             self.reporter.warning("Navigation warning: %s", str(e).split("\n")[0])
         page.wait_for_timeout(3000)
 
@@ -331,22 +329,18 @@ class ProfileExtractor:
                 "Page unlocked, resuming",
             )
 
-        try:
+        with contextlib.suppress(PlaywrightError):
             page.wait_for_selector(
                 SELECTOR_USER_SHELL,
                 state="attached",
                 timeout=SELECTOR_TIMEOUT_MS,
             )
-        except Exception:
-            pass
 
-        try:
+        with contextlib.suppress(PlaywrightError):
             tab = page.locator(SELECTOR_VIDEOS_TAB)
             if tab.count() > 0:
                 tab.first.click(force=True)
                 page.wait_for_timeout(3000)
-        except Exception:
-            pass
 
     def _ensure_items_visible(
         self,
@@ -361,7 +355,7 @@ class ProfileExtractor:
                     state="attached",
                     timeout=SELECTOR_TIMEOUT_MS,
                 )
-            except Exception:
+            except PlaywrightError:
                 self.reporter.warning("No video links found after 30s")
                 page.evaluate("window.scrollTo(0, 500)")
                 page.wait_for_timeout(3000)
@@ -393,7 +387,7 @@ class ProfileExtractor:
                 cached_ids = set(videos_dict.keys())
                 self.reporter.clear_status()
                 self.reporter.info("Loaded %d posts from cache", len(videos_dict))
-            except Exception as e:
+            except (OSError, ValueError, TypeError) as e:
                 self.reporter.clear_status()
                 self.reporter.error("Cache load failed: %s", str(e))
                 videos_dict = {}
@@ -402,7 +396,7 @@ class ProfileExtractor:
             return videos_dict
 
         if context is None:
-            raise RuntimeError("BrowserContext is None but usejson is False")
+            raise BrowserError("BrowserContext is None but usejson is False")
 
         page = context.pages[0] if context.pages else context.new_page()
         profile_url = f"https://www.tiktok.com/@{self.target_username}"
@@ -416,9 +410,9 @@ class ProfileExtractor:
             page.wait_for_timeout(3000)
             self._scroll_and_collect(page, videos_dict, cached_ids)
             html_content = page.content()
-        except Exception as e:
+        except PlaywrightError as e:
             err_msg = str(e).splitlines()[0] if str(e) else "unknown error"
-            raise RuntimeError(f"Browser extraction failed: {err_msg}") from e
+            raise BrowserError(f"Browser extraction failed: {err_msg}") from e
 
         self._enrich_from_html(html_content, videos_dict)
         if not videos_dict:
@@ -431,7 +425,7 @@ class ProfileExtractor:
         try:
             with open(self.json_path, "w", encoding="utf-8") as f:
                 json.dump(videos_dict, f, indent=4)
-        except Exception as e:
+        except (OSError, TypeError) as e:
             self.reporter.error("Cache save failed: %s", str(e))
 
         self.reporter.clear_status()

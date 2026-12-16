@@ -1,36 +1,19 @@
-import subprocess
-import time
+import contextlib
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import Any
 
-from playwright.sync_api import BrowserContext, Playwright, sync_playwright
+import requests
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import sync_playwright
 
-from ttdl.browser import detect_browser
+from ttdl.browser import launch_browser_context, resolve_browser_session
 from ttdl.config import AppConfig
 from ttdl.downloader import MediaDownloader
+from ttdl.errors import BrowserError, TtdlError
 from ttdl.events import Reporter
 from ttdl.extractor import ProfileExtractor
-from ttdl.models import DateFilter, PostItem
-from ttdl.scraper import IMAGE_POST_MARKER, MusicalDownScraper
-from ttdl.termux import is_termux
-
-EDGE_USER_AGENT: Final[str] = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36 Edg/127.0.0.0"
-)
-CHROME_USER_AGENT: Final[str] = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36"
-)
-CDP_ENDPOINT: Final[str] = "http://localhost:9222"
-JS_WEBDRIVER_BYPASS: Final[str] = (
-    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-)
-JS_MOBILE_BYPASS: Final[str] = """
-Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-Object.defineProperty(navigator, 'maxTouchPoints', {get: () => 0});
-delete window.ontouchstart;
-"""
+from ttdl.models import DateFilter, PhotoMetadata, PostItem
+from ttdl.scraper import IMAGE_POST_MARKER, MediaScraper
 
 
 def _resolve_author_string(author: Any, default_username: str) -> str:
@@ -64,15 +47,9 @@ class TikTokDownloader:
         self.usejson = usejson
         self.force = force
 
-        if is_termux():
-            self.browser_name = "termux_cdp"
-            self.browser_path = ""
-        else:
-            self.browser_name, default_path = detect_browser()
-            self.browser_path = self.config.browser_executable or default_path
-
-        self.session_dir = self.config.session_dir / self.browser_name
-        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.browser_name, self.browser_path, self.session_dir = (
+            resolve_browser_session(self.config)
+        )
         self.output_dir = self.config.downloads_dir / self.target_username
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -95,96 +72,6 @@ class TikTokDownloader:
         self.reporter.info("Filtered %d of %d posts", len(filtered), len(posts))
         return filtered
 
-    def _browser_user_agent(self) -> str:
-        return EDGE_USER_AGENT if self.browser_name == "edge" else CHROME_USER_AGENT
-
-    def _launch_termux_browser(self, p: Playwright) -> BrowserContext:
-        subprocess.run(
-            [
-                "adb",
-                "forward",
-                "tcp:9222",
-                "localabstract:chrome_devtools_remote",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        subprocess.run(
-            [
-                "adb",
-                "shell",
-                "am",
-                "start",
-                "-n",
-                "com.android.chrome/com.google.android.apps.chrome.Main",
-                "-d",
-                "about:blank",
-            ],
-            capture_output=True,
-            check=False,
-        )
-        time.sleep(3)
-        try:
-            browser = p.chromium.connect_over_cdp(CDP_ENDPOINT)
-        except Exception as e:
-            raise RuntimeError("Failed to connect to Android Chrome") from e
-
-        context = browser.contexts[0]
-        if context.pages:
-            page = context.pages[0]
-            for tab in context.pages[1:]:
-                try:
-                    tab.close()
-                except Exception:
-                    pass
-        else:
-            page = context.new_page()
-
-        client = context.new_cdp_session(page)
-        client.send(
-            "Network.setUserAgentOverride",
-            {
-                "userAgent": self._browser_user_agent(),
-                "platform": "Win32",
-                "userAgentMetadata": {
-                    "architecture": "x86",
-                    "bitness": "64",
-                    "mobile": False,
-                    "model": "",
-                    "platform": "Windows",
-                    "platformVersion": "10.0.0",
-                },
-            },
-        )
-        page.add_init_script(JS_MOBILE_BYPASS)
-        return context
-
-    def _launch_desktop_browser(self, p: Playwright) -> BrowserContext:
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=str(self.session_dir),
-            executable_path=self.browser_path,
-            headless=False,
-            user_agent=self._browser_user_agent(),
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--start-maximized",
-                "--window-position=100,100",
-                "--window-size=1280,900",
-                "--no-first-run",
-                "--force-device-scale-factor=1",
-            ],
-            ignore_default_args=["--enable-automation"],
-            no_viewport=True,
-        )
-        context.add_init_script(JS_WEBDRIVER_BYPASS)
-        return context
-
-    def _launch_browser(self, p: Playwright) -> BrowserContext:
-        if is_termux():
-            return self._launch_termux_browser(p)
-
-        return self._launch_desktop_browser(p)
-
     def _build_video_list(self, posts: dict[str, dict[str, Any]]) -> list[PostItem]:
         videos: list[PostItem] = []
         for vid_id, data in posts.items():
@@ -203,28 +90,55 @@ class TikTokDownloader:
             )
         return videos
 
+    def _download_photo_collection(
+        self, photos: list[PhotoMetadata], dl: MediaDownloader
+    ) -> tuple[int, bool]:
+        photos_done = 0
+        any_failed = False
+
+        for ph in photos:
+            photo_result = dl.download_photo(ph)
+            if photo_result.status == "downloaded":
+                photos_done += 1
+            elif photo_result.status == "failed":
+                any_failed = True
+
+        return photos_done, any_failed
+
     def _process_single_video(
         self,
         video: PostItem,
         do_photo: bool,
-        scraper: MusicalDownScraper,
+        scraper: MediaScraper,
         dl: MediaDownloader,
     ) -> tuple[int, int, int, list[PostItem]]:
         try:
-            dl_url = scraper.fetch_musicaldown_link(video.url)
+            dl_url = scraper.fetch_download_link(video.url)
             if dl_url == IMAGE_POST_MARKER:
                 if not do_photo:
                     return 0, 0, 1, []
 
-                photos = scraper.fetch_musicaldown_photos(
+                photos = scraper.fetch_photos(
                     video.url, video.video_id, video.create_time
                 )
-                photos_done = sum(1 for ph in photos if dl.download_photo(ph))
-                return 0, photos_done, 0, []
+                photos_done, any_failed = self._download_photo_collection(photos, dl)
+                failed = [video] if any_failed else []
+                return 0, photos_done, 0, failed
 
-            dl.download_and_process_video(video, dl_url)
-            return 1, 0, 0, []
-        except Exception as e:
+            video_result = dl.download_and_process_video(video, dl_url)
+
+            if video_result.status == "downloaded":
+                return 1, 0, 0, []
+
+            if video_result.status == "skipped":
+                if video_result.reason and not video_result.reason.startswith("res "):
+                    self.reporter.warning(
+                        "Skipped %s (%s)", video.video_id, video_result.reason
+                    )
+                return 0, 0, 1, []
+
+            return 0, 0, 0, [video]
+        except (TtdlError, requests.RequestException, OSError) as e:
             msg = str(e).split("\n")[0]
             self.reporter.error("Failed %s: %s", video.video_id, msg)
             return 0, 0, 0, [video]
@@ -232,19 +146,20 @@ class TikTokDownloader:
     def _process_single_photo_post(
         self,
         photo_post: PostItem,
-        scraper: MusicalDownScraper,
+        scraper: MediaScraper,
         dl: MediaDownloader,
     ) -> tuple[int, int, list[PostItem]]:
         try:
-            photos = scraper.fetch_musicaldown_photos(
+            photos = scraper.fetch_photos(
                 photo_post.url, photo_post.video_id, photo_post.create_time
             )
             if not photos or all(ph.output_path.exists() for ph in photos):
                 return 0, 1, []
 
-            photos_done = sum(1 for ph in photos if dl.download_photo(ph))
-            return photos_done, 0, []
-        except Exception as e:
+            photos_done, any_failed = self._download_photo_collection(photos, dl)
+            failed = [photo_post] if any_failed else []
+            return photos_done, 0, failed
+        except (TtdlError, requests.RequestException, OSError) as e:
             msg = str(e).split("\n")[0]
             self.reporter.error("Failed %s: %s", photo_post.video_id, msg)
             return 0, 0, [photo_post]
@@ -253,7 +168,7 @@ class TikTokDownloader:
         self,
         items: list[PostItem],
         do_photo: bool,
-        scraper: MusicalDownScraper,
+        scraper: MediaScraper,
         dl: MediaDownloader,
     ) -> tuple[int, int, int, list[PostItem]]:
         videos_done = 0
@@ -295,8 +210,8 @@ class TikTokDownloader:
 
         with sync_playwright() as p:
             try:
-                context = self._launch_browser(p)
-            except Exception as e:
+                context, _ = launch_browser_context(p, self.config, stealth=True)
+            except (BrowserError, PlaywrightError) as e:
                 self.reporter.error("Browser launch failed: %s", str(e).split("\n")[0])
                 self.reporter.warning("Ensure Chrome/Edge is installed")
                 return None
@@ -304,10 +219,8 @@ class TikTokDownloader:
             try:
                 return extractor.extract_profile_posts(context)
             finally:
-                try:
+                with contextlib.suppress(PlaywrightError):
                     context.close()
-                except Exception:
-                    pass
 
     def _prepare_work_items(
         self,
@@ -366,7 +279,7 @@ class TikTokDownloader:
             self.reporter.info("Range: %s", self.date_filter.describe())
 
         dl = MediaDownloader(self.config, self.reporter)
-        scraper = MusicalDownScraper(self.config, self.output_dir, self.reporter)
+        scraper = MediaScraper(self.config, self.output_dir, self.reporter)
         extractor = ProfileExtractor(
             self.target_username,
             self.config,

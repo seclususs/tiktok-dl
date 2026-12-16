@@ -11,6 +11,7 @@ try:
     from ttdl import __version__
     from ttdl.config import AppConfig, clean_cache, format_size, open_config_editor
     from ttdl.direct import DirectDownloader
+    from ttdl.errors import TtdlError
     from ttdl.live import LiveDownloader
     from ttdl.models import DateFilter
     from ttdl.reporter import CliReporter
@@ -266,10 +267,7 @@ def _is_url_or_file_target(target: str) -> bool:
     if os.path.isfile(t):
         return True
 
-    if lower.endswith(".txt"):
-        return True
-
-    return False
+    return bool(lower.endswith(".txt"))
 
 
 def _detect_subcommand(args_list: Sequence[str]) -> str | None:
@@ -289,6 +287,37 @@ def _ensure_playwright_installed(reporter: CliReporter) -> None:
         reporter.error("Missing dependency '%s'", e.name)
         reporter.info("Run: pip install .")
         sys.exit(EXIT_FAILURE)
+
+
+def _handle_config_set(
+    args: argparse.Namespace, config: AppConfig, reporter: CliReporter
+) -> int:
+    if not args.key or args.value is None:
+        reporter.error("Usage: ttdl config set <key> <value>")
+        return EXIT_FAILURE
+
+    if config.set_setting(args.key, args.value):
+        reporter.success("Set %s = %s", args.key, args.value)
+        return EXIT_SUCCESS
+
+    reporter.error("Invalid key or value: %s", args.key)
+    return EXIT_FAILURE
+
+
+def _handle_config_get(
+    args: argparse.Namespace, config: AppConfig, reporter: CliReporter
+) -> int:
+    if not args.key:
+        reporter.error("Usage: ttdl config get <key>")
+        return EXIT_FAILURE
+
+    val = config.get_setting(args.key)
+    if val is not None:
+        print(val)
+        return EXIT_SUCCESS
+
+    reporter.error("Unknown key: %s", args.key)
+    return EXIT_FAILURE
 
 
 def _handle_config(
@@ -311,29 +340,10 @@ def _handle_config(
         return EXIT_SUCCESS
 
     if action == "set":
-        if not args.key or args.value is None:
-            reporter.error("Usage: ttdl config set <key> <value>")
-            return EXIT_FAILURE
-
-        if config.set_setting(args.key, args.value):
-            reporter.success("Set %s = %s", args.key, args.value)
-            return EXIT_SUCCESS
-
-        reporter.error("Invalid key or value: %s", args.key)
-        return EXIT_FAILURE
+        return _handle_config_set(args, config, reporter)
 
     if action == "get":
-        if not args.key:
-            reporter.error("Usage: ttdl config get <key>")
-            return EXIT_FAILURE
-
-        val = config.get_setting(args.key)
-        if val is not None:
-            print(val)
-            return EXIT_SUCCESS
-
-        reporter.error("Unknown key: %s", args.key)
-        return EXIT_FAILURE
+        return _handle_config_get(args, config, reporter)
 
     if config.cfg_path.is_file():
         print(f"# Active config: {config.cfg_path}\n")
@@ -377,6 +387,7 @@ def _handle_url(
         reporter.error("No valid URLs provided")
         return EXIT_FAILURE
 
+    config.validate_dependencies(require_ffmpeg=True)
     return DirectDownloader(config, reporter, urls).execute()
 
 
@@ -430,6 +441,104 @@ def _handle_profile_download(
     ).execute()
 
 
+def _dispatch_subcommand(
+    args_list: list[str], config: AppConfig, reporter: CliReporter
+) -> int:
+    parser = _build_subcommand_parser()
+    args = parser.parse_args(args_list)
+    cmd: str = args.command
+
+    if cmd == "config":
+        return _handle_config(args, config, reporter)
+
+    if cmd == "clean":
+        return _handle_clean(args, config, reporter)
+
+    if cmd == "login":
+        if TERMUX_PREFIX_KEY in os.environ.get("PREFIX", ""):
+            from ttdl.termux import setup_termux
+
+            setup_termux(reporter)
+        _ensure_playwright_installed(reporter)
+        return _handle_login(config, reporter)
+
+    return EXIT_SUCCESS
+
+
+def _dispatch_username_target(
+    first_target: str,
+    args: argparse.Namespace,
+    config: AppConfig,
+    reporter: CliReporter,
+) -> int:
+    username = first_target.lstrip("@").strip()
+    if not username:
+        reporter.error("Target username empty")
+        return EXIT_FAILURE
+
+    args.user = username
+    if getattr(args, "live", False):
+        reporter.mode = "live"
+        return _handle_live(args, config, reporter)
+
+    cached = getattr(args, "cached", False) or getattr(args, "cache", False)
+    if not cached and TERMUX_PREFIX_KEY in os.environ.get("PREFIX", ""):
+        from ttdl.termux import setup_termux
+
+        setup_termux(reporter)
+
+    if not cached:
+        _ensure_playwright_installed(reporter)
+
+    return _handle_profile_download(args, config, reporter)
+
+
+def _dispatch_target(
+    args: argparse.Namespace,
+    config: AppConfig,
+    reporter: CliReporter,
+) -> int:
+    targets: list[str] = getattr(args, "targets", [])
+    if not targets:
+        reporter.error("No target specified")
+        reporter.info("Run 'ttdl --help' for usage details")
+        return EXIT_FAILURE
+
+    first_target = targets[0]
+
+    if first_target == "url":
+        if len(targets) > 1:
+            args.target = targets[1:]
+            return _handle_url(args, config, reporter)
+
+        reporter.error("Direct download requires URL or file (e.g. ttdl <url>)")
+        reporter.info("Run 'ttdl --help' for usage details")
+        return EXIT_FAILURE
+
+    if first_target in ("batch", "video", "photo", "live"):
+        if len(targets) <= 1:
+            reporter.error("No target username specified for '%s'", first_target)
+            reporter.info("Run 'ttdl --help' for usage details")
+            return EXIT_FAILURE
+
+        if first_target in ("video", "photo", "live"):
+            setattr(args, first_target, True)
+        first_target = targets[1]
+
+    if _is_url_or_file_target(first_target):
+        args.target = targets
+        return _handle_url(args, config, reporter)
+
+    if _is_username_target(first_target):
+        return _dispatch_username_target(first_target, args, config, reporter)
+
+    reporter.error("Target '%s' is unrecognized", first_target)
+    reporter.info("Target must be username (e.g. @user or user) or URL")
+    reporter.info("Direct download requires URL or file (e.g. ttdl <url>)")
+    reporter.info("Run 'ttdl --help' for usage details")
+    return EXIT_FAILURE
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     reporter = CliReporter(mode="mass")
     try:
@@ -439,106 +548,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             top_parser.print_help()
             sys.exit(EXIT_SUCCESS)
 
-        workspace_dir = Path.cwd()
-        config = AppConfig(workspace_dir)
+        config = AppConfig(Path.cwd())
+        if _detect_subcommand(args_list) is not None:
+            return _dispatch_subcommand(args_list, config, reporter)
 
-        subcmd = _detect_subcommand(args_list)
-
-        if subcmd is not None:
-            parser = _build_subcommand_parser()
-            args = parser.parse_args(args_list)
-
-            cmd: str = args.command
-
-            if cmd == "config":
-                return _handle_config(args, config, reporter)
-
-            if cmd == "clean":
-                return _handle_clean(args, config, reporter)
-
-            if cmd == "login":
-                if TERMUX_PREFIX_KEY in os.environ.get("PREFIX", ""):
-                    from ttdl.termux import setup_termux
-
-                    setup_termux(reporter)
-                _ensure_playwright_installed(reporter)
-                return _handle_login(config, reporter)
-
-            return EXIT_SUCCESS
-
-        parser = _build_top_parser()
-        args = parser.parse_args(args_list)
-        targets: list[str] = getattr(args, "targets", [])
-
-        if not targets:
-            reporter.error("No target specified")
-            reporter.info("Run 'ttdl --help' for usage details")
-            return EXIT_FAILURE
-
-        first_target = targets[0]
-
-        if first_target == "url":
-            if len(targets) > 1:
-                setattr(args, "target", targets[1:])
-                return _handle_url(args, config, reporter)
-
-            reporter.error("Direct download requires URL or file (e.g. ttdl <url>)")
-            reporter.info("Run 'ttdl --help' for usage details")
-            return EXIT_FAILURE
-
-        if first_target in ("batch", "video", "photo", "live"):
-            if len(targets) > 1:
-                if first_target == "video":
-                    setattr(args, "video", True)
-                elif first_target == "photo":
-                    setattr(args, "photo", True)
-                elif first_target == "live":
-                    setattr(args, "live", True)
-
-                first_target = targets[1]
-            else:
-                reporter.error("No target username specified for '%s'", first_target)
-                reporter.info("Run 'ttdl --help' for usage details")
-                return EXIT_FAILURE
-
-        if _is_url_or_file_target(first_target):
-            setattr(args, "target", targets)
-            return _handle_url(args, config, reporter)
-
-        if _is_username_target(first_target):
-            username = first_target.lstrip("@").strip()
-            if not username:
-                reporter.error("Target username empty")
-                return EXIT_FAILURE
-
-            setattr(args, "user", username)
-
-            if getattr(args, "live", False):
-                reporter.mode = "live"
-                return _handle_live(args, config, reporter)
-
-            cached = getattr(args, "cached", False) or getattr(args, "cache", False)
-            if not cached and TERMUX_PREFIX_KEY in os.environ.get("PREFIX", ""):
-                from ttdl.termux import setup_termux
-
-                setup_termux(reporter)
-
-            if not cached:
-                _ensure_playwright_installed(reporter)
-
-            return _handle_profile_download(args, config, reporter)
-
-        reporter.error("Target '%s' is unrecognized", first_target)
-        reporter.info("Target must be username (e.g. @user or user) or URL")
-        reporter.info("Direct download requires URL or file (e.g. ttdl <url>)")
-        reporter.info("Run 'ttdl --help' for usage details")
-        return EXIT_FAILURE
+        args = _build_top_parser().parse_args(args_list)
+        return _dispatch_target(args, config, reporter)
 
     except KeyboardInterrupt:
         reporter.clear_status()
         reporter.warning("Aborted by user")
         sys.exit(EXIT_INTERRUPT)
-    except (ValueError, RuntimeError) as err:
+    except TtdlError as err:
         reporter.error("Error: %s", err)
         sys.exit(EXIT_FAILURE)
 

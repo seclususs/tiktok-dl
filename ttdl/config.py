@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import shutil
@@ -8,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+from ttdl.errors import DependencyError, InputError
 from ttdl.termux import is_termux
 
 BYTES_PER_KB: Final[int] = 1024
@@ -60,19 +62,22 @@ CONFIG_CLEAN_FILES: Final[tuple[str, ...]] = ("config.toml", "cookies.txt")
 def _parse_size(size_str: str) -> int:
     raw = size_str.upper().strip()
 
-    if raw.endswith("GB"):
-        return int(float(raw[:-2]) * BYTES_PER_GB)
+    try:
+        if raw.endswith("GB"):
+            return int(float(raw[:-2]) * BYTES_PER_GB)
 
-    if raw.endswith("MB"):
-        return int(float(raw[:-2]) * BYTES_PER_MB)
+        if raw.endswith("MB"):
+            return int(float(raw[:-2]) * BYTES_PER_MB)
 
-    if raw.endswith("KB"):
-        return int(float(raw[:-2]) * BYTES_PER_KB)
+        if raw.endswith("KB"):
+            return int(float(raw[:-2]) * BYTES_PER_KB)
 
-    if raw.endswith("B"):
-        return int(raw[:-1])
+        if raw.endswith("B"):
+            return int(raw[:-1])
 
-    return int(raw)
+        return int(raw)
+    except ValueError as err:
+        raise InputError(f"Invalid size format: {size_str}") from err
 
 
 def format_size(num_bytes: int) -> str:
@@ -166,7 +171,7 @@ class AppConfig:
     max_stale_scrolls: int = 10
     manual_wait_rounds: int = 60
     manual_wait_interval_ms: int = 5000
-    musicaldown_max_retries: int = 3
+    scraper_max_retries: int = 3
 
     # Download constraints
     min_file_size: str = "100KB"
@@ -204,10 +209,8 @@ class AppConfig:
             self.config_dir,
         )
         for folder in folders:
-            try:
+            with contextlib.suppress(OSError):
                 folder.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
 
     def _load_scraper_section(self, section: dict[str, Any]) -> None:
         self.min_video_height = section.get("min_video_height", self.min_video_height)
@@ -224,8 +227,8 @@ class AppConfig:
         self.manual_wait_interval_ms = section.get(
             "manual_wait_interval_ms", self.manual_wait_interval_ms
         )
-        self.musicaldown_max_retries = section.get(
-            "musicaldown_max_retries", self.musicaldown_max_retries
+        self.scraper_max_retries = section.get(
+            "scraper_max_retries", self.scraper_max_retries
         )
 
     def _load_download_section(self, section: dict[str, Any]) -> None:
@@ -270,11 +273,9 @@ class AppConfig:
             self._load_browser_section(data["browser"])
 
     def reset_config(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
             self.cfg_path.write_text(DEFAULT_TOML_CONTENT, encoding="utf-8")
-        except OSError:
-            pass
 
     def get_setting(self, key: str) -> Any:
         normalized_key = key.split(".")[-1].strip()
@@ -333,15 +334,15 @@ class AppConfig:
     def validate_dependencies(self, require_ffmpeg: bool = False) -> None:
         for pattern in TMP_CLEAN_PATTERNS:
             for f in self.tmp_dir.glob(pattern):
-                try:
+                with contextlib.suppress(OSError):
                     f.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
         if require_ffmpeg:
             for binary in ("ffmpeg", "ffprobe"):
                 if not shutil.which(binary):
-                    raise RuntimeError(f"Required binary '{binary}' not found in PATH")
+                    raise DependencyError(
+                        f"Required binary '{binary}' not found in PATH"
+                    )
 
 
 def open_config_editor(cfg_path: Path) -> None:
@@ -360,7 +361,7 @@ def open_config_editor(cfg_path: Path) -> None:
             try:
                 startfile(str(cfg_path))
                 return
-            except Exception:
+            except OSError:
                 pass
         subprocess.run(["notepad.exe", str(cfg_path)], check=False)
         return
@@ -376,13 +377,11 @@ def open_config_editor(cfg_path: Path) -> None:
 
 
 def _purge_file(p: Path) -> tuple[int, int]:
-    try:
+    with contextlib.suppress(OSError):
         if p.is_file():
             size = p.stat().st_size
             p.unlink(missing_ok=True)
             return 1, size
-    except OSError:
-        pass
 
     return 0, 0
 
@@ -401,10 +400,23 @@ def _purge_directory_contents(d: Path) -> tuple[int, int]:
             freed += b
 
         for name in dirs:
-            try:
+            with contextlib.suppress(OSError):
                 (Path(root) / name).rmdir()
-            except OSError:
-                pass
+
+    return removed, freed
+
+
+def _clean_glob_patterns(directory: Path, patterns: tuple[str, ...]) -> tuple[int, int]:
+    if not directory.exists():
+        return 0, 0
+
+    removed = 0
+    freed = 0
+    for pat in patterns:
+        for matched_file in directory.glob(pat):
+            r, b = _purge_file(matched_file)
+            removed += r
+            freed += b
 
     return removed, freed
 
@@ -420,31 +432,18 @@ def clean_cache(
         files_removed += count
         bytes_freed += bytes_count
 
-    # Clean JSON cache
-    if (clean_all or clean_json) and config.json_dir.exists():
-        for json_file in config.json_dir.glob("*.json"):
-            _track(*_purge_file(json_file))
+    if clean_all or clean_json:
+        _track(*_clean_glob_patterns(config.json_dir, ("*.json",)))
 
     if clean_json and not clean_all:
         return files_removed, bytes_freed
 
-    # Clean temporary downloads and fragments
-    if config.tmp_dir.exists():
-        for pat in TMP_CLEAN_PATTERNS:
-            for tmp_file in config.tmp_dir.glob(pat):
-                _track(*_purge_file(tmp_file))
+    _track(*_clean_glob_patterns(config.tmp_dir, TMP_CLEAN_PATTERNS))
+    _track(*_clean_glob_patterns(config.logs_dir, LOG_CLEAN_PATTERNS))
 
-    # Clean logs
-    if config.logs_dir.exists():
-        for pat in LOG_CLEAN_PATTERNS:
-            for log_file in config.logs_dir.glob(pat):
-                _track(*_purge_file(log_file))
-
-    # Clean browser sessions
     if config.session_dir.exists():
         _track(*_purge_directory_contents(config.session_dir))
 
-    # Clean configs and cookies when clean all
     if clean_all and config.config_dir.exists():
         for cfg_name in CONFIG_CLEAN_FILES:
             _track(*_purge_file(config.config_dir / cfg_name))
