@@ -43,6 +43,7 @@ WEBCAST_INFO_API: Final[str] = "https://webcast.tiktok.com/webcast/room/info/?ai
 WAF_RESTRICTED_CODE: Final[int] = 4003110
 BYTES_IN_MB: Final[int] = 1048576
 BYTES_IN_KB: Final[int] = 1024
+ISO_DATETIME_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def _calc_quality_tier(q_name: str, res: str) -> int:
@@ -349,11 +350,14 @@ class LiveDownloader:
 
         return _select_highest_quality_stream(stream_url)
 
-    def _finalize_recording(self, raw_file: Path, final_file: Path) -> None:
+    def _finalize_recording(
+        self, raw_file: Path, final_file: Path, timestamp: int
+    ) -> None:
         if not raw_file.exists() or raw_file.stat().st_size == 0:
             return
 
         self.reporter.set_status("Finalizing recording")
+        iso_time = timestamp_to_utc(timestamp).strftime(ISO_DATETIME_FORMAT)
         remux_cmd = [
             "ffmpeg",
             "-y",
@@ -365,26 +369,39 @@ class LiveDownloader:
             "copy",
             "-movflags",
             "+faststart",
+            "-metadata",
+            f"creation_time={iso_time}",
+            "-metadata",
+            f"date={iso_time}",
+            "-metadata:s",
+            f"creation_time={iso_time}",
             str(final_file),
         ]
 
-        with contextlib.suppress(subprocess.SubprocessError, OSError):
-            res = subprocess.run(
-                remux_cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if (
-                res.returncode == 0
-                and final_file.exists()
-                and final_file.stat().st_size > 0
-            ):
-                raw_file.unlink(missing_ok=True)
-                return
-        self.reporter.clear_status()
+        remuxed = False
+        try:
+            with contextlib.suppress(subprocess.SubprocessError, OSError):
+                res = subprocess.run(
+                    remux_cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if (
+                    res.returncode == 0
+                    and final_file.exists()
+                    and final_file.stat().st_size > 0
+                ):
+                    raw_file.unlink(missing_ok=True)
+                    remuxed = True
+        finally:
+            self.reporter.clear_status()
 
-        if raw_file.exists():
+        if not remuxed and raw_file.exists():
             raw_file.replace(final_file)
+
+        if final_file.exists():
+            with contextlib.suppress(OSError):
+                os.utime(final_file, (timestamp, timestamp))
 
     def _read_last_ffmpeg_error(self, err_log: Path) -> str:
         if not err_log.exists():
@@ -419,6 +436,7 @@ class LiveDownloader:
         raw_file: Path,
         out_file: Path,
         err_log: Path,
+        timestamp: int,
     ) -> int:
         proc: subprocess.Popen[bytes] | None = None
 
@@ -448,7 +466,7 @@ class LiveDownloader:
                 self.reporter.error("FFmpeg recording failed%s", err_detail)
                 return 1
 
-            self._finalize_recording(raw_file, out_file)
+            self._finalize_recording(raw_file, out_file, timestamp)
             if out_file.exists():
                 self.reporter.success("Live stream complete: %s", out_file.name)
             else:
@@ -459,7 +477,7 @@ class LiveDownloader:
             tracker.stop()
             self.reporter.clear_status()
             self._stop_recording_proc(proc)
-            self._finalize_recording(raw_file, out_file)
+            self._finalize_recording(raw_file, out_file, timestamp)
 
             if out_file.exists():
                 self.reporter.warning("Live stream interrupted: %s", out_file.name)
@@ -472,7 +490,7 @@ class LiveDownloader:
             self.reporter.clear_status()
 
             if raw_file.exists() and not out_file.exists():
-                self._finalize_recording(raw_file, out_file)
+                self._finalize_recording(raw_file, out_file, timestamp)
 
             self.reporter.error("Recording error: %s", str(e))
             return 1
@@ -485,7 +503,7 @@ class LiveDownloader:
 
     def execute(self) -> int:
         self.reporter.info("@%s (live)", self.target)
-        live_out_dir = self.config.downloads_dir / "live" / self.target
+        live_out_dir = self.config.downloads_dir / self.target
 
         try:
             is_live, room_id = self._check_live_status()
@@ -546,7 +564,9 @@ class LiveDownloader:
 
         self.reporter.info("Recording to %s", out_file.name)
         err_log = self.config.tmp_dir / f"ffmpeg_live_{timestamp}.log"
-        return self._record_live_stream(cmd, tracker, raw_file, out_file, err_log)
+        return self._record_live_stream(
+            cmd, tracker, raw_file, out_file, err_log, timestamp
+        )
 
 
 class _SizeTracker:
@@ -557,7 +577,7 @@ class _SizeTracker:
         reporter: Reporter,
         target_file: Path | None = None,
     ) -> None:
-        self.out_dir = downloads_dir / "live" / target
+        self.out_dir = downloads_dir / target
         self.target_file = target_file
         self.reporter = reporter
         self.active = False

@@ -105,9 +105,9 @@ ttdl @username --live
 
 Output lands in the standard Downloads folder:
 
-- **Windows**: `%USERPROFILE%\Downloads\ttdl\live\<username>\`
-- **Linux / macOS**: `~/Downloads/ttdl/live/<username>/`
-- **Termux (Android)**: `/storage/emulated/0/Download/ttdl/live/<username>/`
+- **Windows**: `%USERPROFILE%\Downloads\ttdl\<username>\`
+- **Linux / macOS**: `~/Downloads/ttdl/<username>/`
+- **Termux (Android)**: `/storage/emulated/0/Download/ttdl/<username>/`
 
 ## Configuration
 
