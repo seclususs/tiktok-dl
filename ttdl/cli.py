@@ -26,6 +26,8 @@ DEFAULT_TERM_HEIGHT: Final[int] = 20
 MIN_HELP_WIDTH: Final[int] = 30
 MAX_HELP_WIDTH: Final[int] = 80
 MAX_HELP_POS: Final[int] = 22
+MOBILE_HELP_WIDTH_THRESHOLD: Final[int] = 55
+MOBILE_HELP_POS: Final[int] = 18
 
 EXIT_SUCCESS: Final[int] = 0
 EXIT_FAILURE: Final[int] = 1
@@ -35,13 +37,14 @@ TERMUX_PREFIX_KEY: Final[str] = "com.termux"
 CONFIG_ACTIONS: Final[list[str]] = ["show", "path", "edit", "set", "get", "reset"]
 UTILITY_COMMANDS: Final[tuple[str, ...]] = ("config", "clean", "login")
 
+CLI_DESCRIPTION: Final[str] = "TikTok video, photo and live downloader"
 CLI_EPILOG: Final[str] = (
     "examples:\n"
-    "  ttdl @username [--video|--photo]\n"
-    "  ttdl username [--video|--photo]\n"
-    "  ttdl https://tiktok.com/...\n"
+    "  ttdl @user [--video|--photo|--live]\n"
+    "  ttdl @user --date 2024-01:2024-06\n"
+    "  ttdl https://vt.tiktok.com/...\n"
     "\n"
-    "commands: login, config, clean (use '<cmd> --help')"
+    "commands: login, config, clean (-h)"
 )
 
 
@@ -53,46 +56,59 @@ def _create_formatter(prog: str) -> argparse.HelpFormatter:
             MAX_HELP_WIDTH,
         ),
     )
-    return argparse.RawTextHelpFormatter(
+    help_pos = (
+        MOBILE_HELP_POS if term_width < MOBILE_HELP_WIDTH_THRESHOLD else MAX_HELP_POS
+    )
+    return argparse.RawDescriptionHelpFormatter(
         prog,
-        max_help_position=MAX_HELP_POS,
+        max_help_position=help_pos,
         width=term_width,
+    )
+
+
+def _add_help_option(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "-h",
+        "--help",
+        action="help",
+        default=argparse.SUPPRESS,
+        help="Show help and exit",
+    )
+
+
+def _add_version_option(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="Show version and exit",
     )
 
 
 def _add_profile_options(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--date",
+        metavar="DATE",
         type=str,
-        help=(
-            "Date filter (YYYY, YYYY-MM, YYYY-MM-DD)\n"
-            "or range (start:end).\n"
-            "Examples:\n"
-            "  2023                   (Whole year 2023)\n"
-            "  2023-10        (Whole month of Oct 2023)\n"
-            "  2023-12-25         (Specific single day)\n"
-            "  2021:2023   (Jan 1, 2021 - Dec 31, 2023)\n"
-            "  2023-01:2023-06   (Jan 1 - Jun 30, 2023)\n"
-            "  2024-12-22:2025-01-01        (Day range)\n"
-            "  2023-03-15:2024            (Mixed range)"
-        ),
+        help="YYYY[-MM[-DD]], start:end",
     )
     p.add_argument(
         "--scrape",
         action="store_true",
-        help="Scrape & cache metadata only,\ndo not download media",
+        help="Scrape metadata cache only",
     )
     p.add_argument(
         "--cache",
         "--cached",
         dest="cached",
         action="store_true",
-        help="Skip browser scraping, load from\nJSON cache and download directly",
+        help="Download from JSON cache",
     )
     p.add_argument(
         "--force",
         action="store_true",
-        help="Force full profile scrape, ignoring\nconsecutive duplicate stop",
+        help="Full scrape, ignore cache",
     )
 
 
@@ -101,39 +117,42 @@ def _build_config_parser(
 ) -> None:
     p_config = subparsers.add_parser(
         "config",
-        help="View, edit, or set configuration values",
-        description="Manage ttdl settings in config file.",
+        usage="%(prog)s [OPTIONS] [ACTION ...]",
+        help="View, edit, or set configuration",
+        description="Manage ttdl settings.",
         formatter_class=_create_formatter,
+        add_help=False,
     )
+    _add_help_option(p_config)
     p_config.add_argument(
         "action",
         nargs="?",
         choices=CONFIG_ACTIONS,
         metavar="ACTION",
         default="show",
-        help="Action: show, path, edit, set, get, reset\n(default: show)",
+        help="show, path, edit, set, get, reset",
     )
-    p_config.add_argument("key", nargs="?", help="Configuration key (for set/get)")
+    p_config.add_argument("key", nargs="?", help="Config key (for set/get)")
     p_config.add_argument("value", nargs="?", help="Value to set (for set)")
     p_config.add_argument(
         "--edit",
         action="store_true",
-        help="Open config file in system text editor",
+        help="Open config in editor",
     )
     p_config.add_argument(
         "--path",
         action="store_true",
-        help="Print path to active config file",
+        help="Print active config path",
     )
     p_config.add_argument(
         "--show",
         action="store_true",
-        help="Print active configuration content",
+        help="Print active config",
     )
     p_config.add_argument(
         "--reset",
         action="store_true",
-        help="Reset configuration to default template",
+        help="Reset config to defaults",
     )
 
 
@@ -142,79 +161,84 @@ def _build_clean_parser(
 ) -> None:
     p_clean = subparsers.add_parser(
         "clean",
+        usage="%(prog)s [OPTIONS]",
         help="Purge cache, logs, and temp files",
-        description="Clean temporary media chunks, browser sessions,\nlogs, and JSON cache.",
+        description="Clean cache, sessions, and temp files.",
         formatter_class=_create_formatter,
+        add_help=False,
     )
+    _add_help_option(p_clean)
     p_clean.add_argument(
         "--all",
         action="store_true",
-        help="Purge everything including profile\nJSON cache and configs",
+        help="Include JSON cache and config",
     )
     p_clean.add_argument(
         "--json",
         action="store_true",
-        help="Purge only profile JSON metadata cache",
+        help="Purge profile JSON cache only",
     )
     p_clean.add_argument(
         "-y",
         "--yes",
         action="store_true",
-        help="Skip confirmation prompt and proceed",
+        help="Skip confirmation prompt",
     )
 
 
 def _build_login_parser(
     subparsers: Any,
 ) -> None:
-    subparsers.add_parser(
+    p_login = subparsers.add_parser(
         "login",
-        help="Log in to TikTok and save cookies",
-        description="Opens browser to authenticate and export\nsession cookies.",
+        usage="%(prog)s [OPTIONS]",
+        help="Log in and save session cookies",
+        description="Authenticate in browser and save cookies.",
         formatter_class=_create_formatter,
+        add_help=False,
     )
+    _add_help_option(p_login)
 
 
 def _build_top_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ttdl",
-        description="TikTok Downloader - Videos, Photos, and Live Streams",
+        usage="%(prog)s [OPTIONS] [TARGET ...]",
+        description=CLI_DESCRIPTION,
         epilog=CLI_EPILOG,
         formatter_class=_create_formatter,
+        add_help=False,
     )
-    parser.add_argument(
-        "-V",
-        "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
-    )
+    _add_help_option(parser)
+    _add_version_option(parser)
     parser.add_argument(
         "--video",
         action="store_true",
-        help="Download videos only from profile",
+        help="Videos only (profile)",
     )
     parser.add_argument(
         "--photo",
         action="store_true",
-        help="Download photos only from profile",
+        help="Photos only (profile)",
     )
     parser.add_argument(
         "--live",
         action="store_true",
-        help="Capture ongoing live stream from target profile",
+        help="Record active live stream",
     )
     parser.add_argument(
         "--cookies",
+        metavar="PATH",
         type=str,
         default=None,
-        help="Path to cookies file (Netscape fmt / cookies.txt)",
+        help="Path to cookies.txt",
     )
     _add_profile_options(parser)
     parser.add_argument(
         "targets",
         nargs="*",
         metavar="TARGET",
-        help="Target @username (or username), URL(s), or file path",
+        help="@user, URL(s), or .txt",
     )
     return parser
 
@@ -222,16 +246,14 @@ def _build_top_parser() -> argparse.ArgumentParser:
 def _build_subcommand_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ttdl",
-        description="TikTok Downloader - Videos, Photos, and Live Streams",
+        usage="%(prog)s <command> [OPTIONS]",
+        description=CLI_DESCRIPTION,
         epilog=CLI_EPILOG,
         formatter_class=_create_formatter,
+        add_help=False,
     )
-    parser.add_argument(
-        "-V",
-        "--version",
-        action="version",
-        version=f"%(prog)s {__version__}",
-    )
+    _add_help_option(parser)
+    _add_version_option(parser)
 
     subparsers = parser.add_subparsers(
         dest="command",
