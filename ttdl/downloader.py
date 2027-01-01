@@ -5,6 +5,7 @@ import os
 import shutil
 import struct
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -13,13 +14,14 @@ from typing import Final, Literal
 import piexif
 import requests
 
-from ttdl.config import AppConfig
+from ttdl.config import BYTES_PER_MB, AppConfig
 from ttdl.errors import DownloadError
 from ttdl.events import Reporter
 from ttdl.models import PhotoMetadata, PostItem
 from ttdl.utils import DEFAULT_UA
 
 DEFAULT_REFERER: Final[str] = "https://musicaldown.com/"
+PROGRESS_UPDATE_INTERVAL_S: Final[float] = 0.1
 SHIFTED_START_THRESHOLD: Final[float] = 0.090
 VFR_RELATIVE_DIFF_THRESHOLD: Final[float] = 0.05
 EXIF_DATETIME_FORMAT: Final[str] = "%Y:%m:%d %H:%M:%S"
@@ -96,6 +98,14 @@ def _parse_content_length(header_val: str | None) -> int:
         return max(0, int(header_val.strip()))
     except ValueError:
         return 0
+
+
+def _format_download_status(prefix: str, downloaded: int, total: int) -> str:
+    dl_mb = downloaded / BYTES_PER_MB
+    if total > 0:
+        total_mb = total / BYTES_PER_MB
+        return f"{prefix} [{dl_mb:.2f}/{total_mb:.2f} MB]"
+    return f"{prefix} [{dl_mb:.2f} MB]"
 
 
 def _parse_frame_rate(raw_rate: object) -> float:
@@ -324,8 +334,12 @@ class MediaDownloader:
         resp: requests.Response,
         temp_dest: Path,
         max_size: int | None,
+        total_size: int = 0,
+        status_prefix: str | None = None,
     ) -> bool:
         downloaded = 0
+        last_update = 0.0
+        last_reported = -1
 
         with open(temp_dest, "wb") as f:
             for chunk in resp.iter_content(chunk_size=self.config.download_chunk_size):
@@ -337,6 +351,24 @@ class MediaDownloader:
                 if max_size and downloaded > max_size:
                     return False
 
+                if status_prefix:
+                    now = time.monotonic()
+                    if last_reported < 0 or now - last_update >= (
+                        PROGRESS_UPDATE_INTERVAL_S
+                    ):
+                        self.reporter.set_status(
+                            _format_download_status(
+                                status_prefix, downloaded, total_size
+                            )
+                        )
+                        last_update = now
+                        last_reported = downloaded
+
+        if status_prefix and downloaded > 0 and downloaded != last_reported:
+            self.reporter.set_status(
+                _format_download_status(status_prefix, downloaded, total_size)
+            )
+
         return True
 
     def _attempt_file_transfer(
@@ -346,6 +378,7 @@ class MediaDownloader:
         temp_dest: Path,
         headers: dict[str, str],
         max_size: int | None,
+        status_prefix: str | None = None,
     ) -> Literal["ok", "too_large"]:
         with requests.get(
             url,
@@ -359,7 +392,13 @@ class MediaDownloader:
             if max_size and total > max_size:
                 return "too_large"
 
-            if not self._stream_response_to_file(resp, temp_dest, max_size):
+            if not self._stream_response_to_file(
+                resp,
+                temp_dest,
+                max_size,
+                total_size=total,
+                status_prefix=status_prefix,
+            ):
                 _cleanup_paths(temp_dest)
                 return "too_large"
 
@@ -372,6 +411,7 @@ class MediaDownloader:
         dest: Path,
         label: str,
         max_size: int | None = None,
+        status_prefix: str | None = None,
     ) -> Literal["ok", "too_large", "failed"]:
         headers = {
             "User-Agent": DEFAULT_UA,
@@ -383,7 +423,12 @@ class MediaDownloader:
             for attempt in range(1, self.config.download_max_retries + 1):
                 try:
                     return self._attempt_file_transfer(
-                        url, dest, temp_dest, headers, max_size
+                        url,
+                        dest,
+                        temp_dest,
+                        headers,
+                        max_size,
+                        status_prefix=status_prefix,
                     )
                 except (
                     requests.exceptions.Timeout,
@@ -462,6 +507,7 @@ class MediaDownloader:
         self,
         metadata: PostItem,
         download_url: str,
+        status_prefix: str | None = None,
     ) -> DownloadResult:
         temp_raw = self.tmp_dir / f"temp_raw_{metadata.video_id}.mp4"
         temp_proc = self.tmp_dir / f"temp_proc_{metadata.video_id}.mp4"
@@ -472,6 +518,7 @@ class MediaDownloader:
                 temp_raw,
                 metadata.video_id,
                 max_size=self.config.max_file_size_bytes,
+                status_prefix=status_prefix,
             )
             if transfer_status == "too_large":
                 return DownloadResult(
@@ -515,7 +562,11 @@ class MediaDownloader:
         finally:
             _cleanup_paths(temp_raw, temp_proc)
 
-    def download_photo(self, photo: PhotoMetadata) -> DownloadResult:
+    def download_photo(
+        self,
+        photo: PhotoMetadata,
+        status_prefix: str | None = None,
+    ) -> DownloadResult:
         if photo.output_path.exists():
             return DownloadResult(status="skipped", reason="exists")
 
@@ -524,6 +575,7 @@ class MediaDownloader:
                 photo.download_url,
                 photo.output_path,
                 f"{photo.post_id}_s{photo.slide_index}",
+                status_prefix=status_prefix,
             )
             if transfer_status == "ok" and photo.output_path.exists():
                 _inject_exif_datetime(photo.output_path, photo.datetime_obj)

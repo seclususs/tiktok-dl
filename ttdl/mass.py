@@ -93,14 +93,17 @@ class TikTokDownloader:
         return videos
 
     def _download_photo_collection(
-        self, photos: list[PhotoMetadata], dl: MediaDownloader
+        self,
+        photos: list[PhotoMetadata],
+        dl: MediaDownloader,
+        status_prefix: str | None = None,
     ) -> tuple[int, bool, list[Path]]:
         photos_done = 0
         any_failed = False
         saved_paths: list[Path] = []
 
         for ph in photos:
-            photo_result = dl.download_photo(ph)
+            photo_result = dl.download_photo(ph, status_prefix=status_prefix)
             if photo_result.status == "downloaded":
                 photos_done += 1
                 saved_paths.extend(photo_result.saved_paths)
@@ -115,6 +118,7 @@ class TikTokDownloader:
         do_photo: bool,
         scraper: MediaScraper,
         dl: MediaDownloader,
+        status_prefix: str | None = None,
     ) -> tuple[int, int, int, list[PostItem], list[Path]]:
         try:
             dl_url = scraper.fetch_download_link(video.url)
@@ -126,12 +130,14 @@ class TikTokDownloader:
                     video.url, video.video_id, video.create_time
                 )
                 photos_done, any_failed, saved_paths = self._download_photo_collection(
-                    photos, dl
+                    photos, dl, status_prefix=status_prefix
                 )
                 failed = [video] if any_failed else []
                 return 0, photos_done, 0, failed, saved_paths
 
-            video_result = dl.download_and_process_video(video, dl_url)
+            video_result = dl.download_and_process_video(
+                video, dl_url, status_prefix=status_prefix
+            )
 
             if video_result.status == "downloaded":
                 return 1, 0, 0, [], list(video_result.saved_paths)
@@ -154,6 +160,7 @@ class TikTokDownloader:
         photo_post: PostItem,
         scraper: MediaScraper,
         dl: MediaDownloader,
+        status_prefix: str | None = None,
     ) -> tuple[int, int, list[PostItem], list[Path]]:
         try:
             photos = scraper.fetch_photos(
@@ -163,7 +170,7 @@ class TikTokDownloader:
                 return 0, 1, [], []
 
             photos_done, any_failed, saved_paths = self._download_photo_collection(
-                photos, dl
+                photos, dl, status_prefix=status_prefix
             )
             failed = [photo_post] if any_failed else []
             return photos_done, 0, failed, saved_paths
@@ -192,10 +199,15 @@ class TikTokDownloader:
                     skipped += 1
                     continue
 
-                self.reporter.set_status(f"Downloading {idx}/{total} ({item.video_id})")
+                status_prefix = f"Downloading {idx}/{total} ({item.video_id})"
+                self.reporter.set_status(status_prefix)
                 if not item.is_photo:
                     vd, pd, sd, fl, sp = self._process_single_video(
-                        item, do_photo=do_photo, scraper=scraper, dl=dl
+                        item,
+                        do_photo=do_photo,
+                        scraper=scraper,
+                        dl=dl,
+                        status_prefix=status_prefix,
                     )
                     videos_done += vd
                     photos_done += pd
@@ -204,7 +216,7 @@ class TikTokDownloader:
                     saved_paths.extend(sp)
                 else:
                     pd, sd, fl_p, sp_p = self._process_single_photo_post(
-                        item, scraper, dl
+                        item, scraper, dl, status_prefix=status_prefix
                     )
                     photos_done += pd
                     skipped += sd

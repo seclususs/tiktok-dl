@@ -107,6 +107,7 @@ class DirectDownloader:
         data: dict[str, Any],
         dl: MediaDownloader,
         scraper: MediaScraper,
+        status_prefix: str | None = None,
     ) -> DownloadResult:
         video_id = data["video_id"]
         photos = scraper.fetch_photos(data["final_url"], video_id, data["createTime"])
@@ -118,7 +119,7 @@ class DirectDownloader:
         failed_photos = 0
         saved_paths: list[Path] = []
         for ph in photos:
-            photo_result = dl.download_photo(ph)
+            photo_result = dl.download_photo(ph, status_prefix=status_prefix)
             if photo_result.status == "downloaded":
                 saved_photos += 1
                 saved_paths.extend(photo_result.saved_paths)
@@ -161,6 +162,7 @@ class DirectDownloader:
         output_dir: Path,
         dl: MediaDownloader,
         scraper: MediaScraper,
+        status_prefix: str | None = None,
     ) -> DownloadResult:
         pi = PostItem.create(
             data["video_id"],
@@ -178,9 +180,13 @@ class DirectDownloader:
 
         dl_url = scraper.fetch_download_link(data["final_url"])
         if dl_url == IMAGE_POST_MARKER:
-            return self._process_photo_item(data, dl, scraper)
+            return self._process_photo_item(
+                data, dl, scraper, status_prefix=status_prefix
+            )
 
-        video_result = dl.download_and_process_video(pi, dl_url)
+        video_result = dl.download_and_process_video(
+            pi, dl_url, status_prefix=status_prefix
+        )
 
         if video_result.status == "downloaded":
             detail = (
@@ -202,14 +208,19 @@ class DirectDownloader:
         output_dir: Path,
         dl: MediaDownloader,
         scraper: MediaScraper,
+        status_prefix: str | None = None,
     ) -> DownloadResult:
         post_type = data["post_type"]
 
         if post_type == "video":
-            return self._process_video_item(data, output_dir, dl, scraper)
+            return self._process_video_item(
+                data, output_dir, dl, scraper, status_prefix=status_prefix
+            )
 
         if post_type == "photo":
-            return self._process_photo_item(data, dl, scraper)
+            return self._process_photo_item(
+                data, dl, scraper, status_prefix=status_prefix
+            )
 
         return DownloadResult(status="skipped", reason="unsupported type")
 
@@ -250,10 +261,15 @@ class DirectDownloader:
             item_result = DownloadResult(status="failed")
 
             with self.reporter:
-                self.reporter.set_status(f"Downloading @{username} ({video_id})")
+                status_prefix = f"Downloading @{username} ({video_id})"
+                self.reporter.set_status(status_prefix)
                 try:
                     item_result = self._process_item_media(
-                        data, output_dir, dl, scraper
+                        data,
+                        output_dir,
+                        dl,
+                        scraper,
+                        status_prefix=status_prefix,
                     )
                 except (TtdlError, requests.RequestException, OSError) as e:
                     error_msg = str(e)
