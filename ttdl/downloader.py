@@ -22,6 +22,7 @@ from ttdl.utils import DEFAULT_UA
 
 DEFAULT_REFERER: Final[str] = "https://musicaldown.com/"
 PROGRESS_UPDATE_INTERVAL_S: Final[float] = 0.1
+MICROSECONDS_PER_SECOND: Final[float] = 1_000_000.0
 SHIFTED_START_THRESHOLD: Final[float] = 0.090
 VFR_RELATIVE_DIFF_THRESHOLD: Final[float] = 0.05
 EXIF_DATETIME_FORMAT: Final[str] = "%Y:%m:%d %H:%M:%S"
@@ -101,11 +102,27 @@ def _parse_content_length(header_val: str | None) -> int:
 
 
 def _format_download_status(prefix: str, downloaded: int, total: int) -> str:
-    dl_mb = downloaded / BYTES_PER_MB
     if total > 0:
-        total_mb = total / BYTES_PER_MB
-        return f"{prefix} [{dl_mb:.2f}/{total_mb:.2f} MB]"
+        pct = min(100, int(downloaded * 100 / total))
+        return f"{prefix} [{pct}%]"
+    dl_mb = downloaded / BYTES_PER_MB
     return f"{prefix} [{dl_mb:.2f} MB]"
+
+
+def _to_encode_status_prefix(status_prefix: str) -> str:
+    if status_prefix.startswith("Downloading "):
+        return f"Encoding {status_prefix[len('Downloading ') :]}"
+    return f"Encoding {status_prefix}"
+
+
+def _parse_ffmpeg_out_time_us(line: str) -> int | None:
+    if not line.startswith("out_time_us="):
+        return None
+    raw_val = line.split("=", 1)[1].strip()
+    try:
+        return max(0, int(raw_val))
+    except ValueError:
+        return None
 
 
 def _parse_frame_rate(raw_rate: object) -> float:
@@ -459,6 +476,58 @@ class MediaDownloader:
             check=True,
         )
 
+    def _execute_ffmpeg_with_progress(
+        self, cmd: list[str], duration_s: float, encode_prefix: str
+    ) -> None:
+        progress_cmd = [*cmd[:2], "-nostats", "-progress", "pipe:1", *cmd[2:]]
+        total_us = duration_s * MICROSECONDS_PER_SECOND
+        self.reporter.set_status(f"{encode_prefix} [0%]")
+        last_pct = 0
+        last_update = time.monotonic()
+
+        proc = subprocess.Popen(
+            progress_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    if line.strip() == "progress=end":
+                        if last_pct < 100:
+                            self.reporter.set_status(f"{encode_prefix} [100%]")
+                            last_pct = 100
+                        continue
+
+                    out_us = _parse_ffmpeg_out_time_us(line)
+                    if out_us is None:
+                        continue
+
+                    pct = min(100, int(out_us * 100 / total_us))
+                    now = time.monotonic()
+                    if pct != last_pct and (
+                        pct == 100 or now - last_update >= PROGRESS_UPDATE_INTERVAL_S
+                    ):
+                        self.reporter.set_status(f"{encode_prefix} [{pct}%]")
+                        last_pct = pct
+                        last_update = now
+
+            returncode = proc.wait()
+            if returncode != 0:
+                raise subprocess.CalledProcessError(returncode, progress_cmd)
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            raise
+
     def _validate_and_probe_video(
         self, temp_raw: Path, video_id: str
     ) -> VideoStreamInfo | DownloadResult:
@@ -492,14 +561,26 @@ class MediaDownloader:
         temp_proc: Path,
         metadata: PostItem,
         info: VideoStreamInfo,
+        status_prefix: str | None = None,
     ) -> None:
         iso_time = metadata.datetime_obj.strftime(ISO_DATETIME_FORMAT)
         if not info.needs_encode:
             cmd = _build_ffmpeg_copy_cmd(temp_raw, temp_proc, iso_time)
+            self._execute_ffmpeg_process(cmd)
         else:
             cmd = _build_ffmpeg_encode_cmd(temp_raw, temp_proc, iso_time, info)
+            if status_prefix:
+                encode_prefix = _to_encode_status_prefix(status_prefix)
+                if info.duration_s > 0.0:
+                    self._execute_ffmpeg_with_progress(
+                        cmd, info.duration_s, encode_prefix
+                    )
+                else:
+                    self.reporter.set_status(encode_prefix)
+                    self._execute_ffmpeg_process(cmd)
+            else:
+                self._execute_ffmpeg_process(cmd)
 
-        self._execute_ffmpeg_process(cmd)
         shutil.move(temp_proc, metadata.output_path)
         _apply_file_timestamp(metadata.output_path, metadata.create_time)
 
@@ -536,7 +617,13 @@ class MediaDownloader:
             if isinstance(probe_or_result, DownloadResult):
                 return probe_or_result
 
-            self._process_video_file(temp_raw, temp_proc, metadata, probe_or_result)
+            self._process_video_file(
+                temp_raw,
+                temp_proc,
+                metadata,
+                probe_or_result,
+                status_prefix=status_prefix,
+            )
             return DownloadResult(
                 status="downloaded",
                 detail=f"{probe_or_result.min_dimension}p",
