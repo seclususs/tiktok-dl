@@ -86,6 +86,7 @@ class DownloadResult:
     reason: str = ""
     detail: str = ""
     reported: bool = False
+    saved_paths: tuple[Path, ...] = ()
 
 
 def _parse_content_length(header_val: str | None) -> int:
@@ -490,7 +491,9 @@ class MediaDownloader:
 
             self._process_video_file(temp_raw, temp_proc, metadata, probe_or_result)
             return DownloadResult(
-                status="downloaded", detail=f"{probe_or_result.min_dimension}p"
+                status="downloaded",
+                detail=f"{probe_or_result.min_dimension}p",
+                saved_paths=(metadata.output_path,),
             )
         except subprocess.CalledProcessError:
             self.reporter.error("FFmpeg error: %s", metadata.video_id)
@@ -525,7 +528,9 @@ class MediaDownloader:
             if transfer_status == "ok" and photo.output_path.exists():
                 _inject_exif_datetime(photo.output_path, photo.datetime_obj)
                 _apply_file_timestamp(photo.output_path, photo.create_time)
-                return DownloadResult(status="downloaded")
+                return DownloadResult(
+                    status="downloaded", saved_paths=(photo.output_path,)
+                )
 
             return DownloadResult(
                 status="failed", reason="download failed", reported=True
@@ -545,6 +550,8 @@ class MediaDownloader:
         candidates: list[tuple[Path, int, int]] = []
 
         for mp4 in output_dir.glob("*.mp4"):
+            if mp4.name.startswith("LIVE_"):
+                continue
             with contextlib.suppress(
                 DownloadError,
                 subprocess.SubprocessError,

@@ -16,6 +16,7 @@ from ttdl.config import AppConfig
 from ttdl.errors import LiveStreamError
 from ttdl.events import Reporter
 from ttdl.models import TIMESTAMP_FORMAT, timestamp_to_utc
+from ttdl.termux import scan_termux_media
 
 QUALITY_TIERS: Final[dict[str, int]] = {
     "origion": 1000,
@@ -468,6 +469,7 @@ class LiveDownloader:
 
             self._finalize_recording(raw_file, out_file, timestamp)
             if out_file.exists():
+                scan_termux_media([out_file], self.reporter)
                 self.reporter.success("Live stream complete: %s", out_file.name)
             else:
                 self.reporter.warning("Stream ended (no data recorded)")
@@ -480,6 +482,7 @@ class LiveDownloader:
             self._finalize_recording(raw_file, out_file, timestamp)
 
             if out_file.exists():
+                scan_termux_media([out_file], self.reporter)
                 self.reporter.warning("Live stream interrupted: %s", out_file.name)
             else:
                 self.reporter.warning("Stream interrupt (no data recorded)")
@@ -491,6 +494,8 @@ class LiveDownloader:
 
             if raw_file.exists() and not out_file.exists():
                 self._finalize_recording(raw_file, out_file, timestamp)
+            if out_file.exists():
+                scan_termux_media([out_file], self.reporter)
 
             self.reporter.error("Recording error: %s", str(e))
             return 1
@@ -503,7 +508,7 @@ class LiveDownloader:
 
     def execute(self) -> int:
         self.reporter.info("@%s (live)", self.target)
-        live_out_dir = self.config.downloads_dir / self.target
+        live_out_dir = self.config.resolve_output_dir(self.target)
 
         try:
             is_live, room_id = self._check_live_status()
@@ -541,8 +546,7 @@ class LiveDownloader:
         raw_file = live_out_dir / f"LIVE_{ts_str}.part.mp4"
 
         tracker = _SizeTracker(
-            self.target,
-            self.config.downloads_dir,
+            live_out_dir,
             self.reporter,
             target_file=raw_file,
         )
@@ -572,12 +576,11 @@ class LiveDownloader:
 class _SizeTracker:
     def __init__(
         self,
-        target: str,
-        downloads_dir: Path,
+        out_dir: Path,
         reporter: Reporter,
         target_file: Path | None = None,
     ) -> None:
-        self.out_dir = downloads_dir / target
+        self.out_dir = out_dir
         self.target_file = target_file
         self.reporter = reporter
         self.active = False

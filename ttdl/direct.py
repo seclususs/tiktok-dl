@@ -11,6 +11,7 @@ from ttdl.errors import DownloadError, InputError, ScraperError, TtdlError
 from ttdl.events import Reporter
 from ttdl.models import PostItem
 from ttdl.scraper import IMAGE_POST_MARKER, MediaScraper
+from ttdl.termux import scan_termux_media
 from ttdl.utils import (
     DEFAULT_UA,
     SNOWFLAKE_TIMESTAMP_SHIFT,
@@ -115,10 +116,12 @@ class DirectDownloader:
         saved_photos = 0
         skipped_photos = 0
         failed_photos = 0
+        saved_paths: list[Path] = []
         for ph in photos:
             photo_result = dl.download_photo(ph)
             if photo_result.status == "downloaded":
                 saved_photos += 1
+                saved_paths.extend(photo_result.saved_paths)
             elif photo_result.status == "skipped":
                 skipped_photos += 1
             else:
@@ -129,6 +132,7 @@ class DirectDownloader:
                 return DownloadResult(
                     status="failed",
                     reason=f"{saved_photos}/{len(photos)} photos saved, {failed_photos} failed",
+                    saved_paths=tuple(saved_paths),
                 )
             return DownloadResult(
                 status="failed", reason=f"{failed_photos} photo(s) failed"
@@ -139,7 +143,11 @@ class DirectDownloader:
             detail = (
                 f"{label} ({skipped_photos} existed)" if skipped_photos > 0 else label
             )
-            return DownloadResult(status="downloaded", detail=detail)
+            return DownloadResult(
+                status="downloaded",
+                detail=detail,
+                saved_paths=tuple(saved_paths),
+            )
 
         return DownloadResult(
             status="skipped",
@@ -180,7 +188,11 @@ class DirectDownloader:
                 if video_result.detail
                 else pi.output_path.name
             )
-            return DownloadResult(status="downloaded", detail=detail)
+            return DownloadResult(
+                status="downloaded",
+                detail=detail,
+                saved_paths=video_result.saved_paths,
+            )
 
         return video_result
 
@@ -228,6 +240,7 @@ class DirectDownloader:
         output_dir: Path,
         dl: MediaDownloader,
         scraper: MediaScraper,
+        saved_files: list[Path],
     ) -> DownloadResult | None:
         username = data["username"]
         video_id = data["video_id"]
@@ -247,6 +260,9 @@ class DirectDownloader:
                     item_result = DownloadResult(status="failed", reason=error_msg)
                 finally:
                     self.reporter.clear_status()
+
+            if item_result.saved_paths:
+                saved_files.extend(item_result.saved_paths)
 
             if error_msg is not None:
                 self.reporter.error("Download failed: %s", error_msg)
@@ -299,6 +315,7 @@ class DirectDownloader:
         saved_count = 0
         skipped_count = 0
         failed_count = 0
+        saved_files: list[Path] = []
 
         for url in self.urls:
             data = self._resolve_target(url)
@@ -310,13 +327,15 @@ class DirectDownloader:
             video_id = data["video_id"]
             self.reporter.info("@%s (%s) (%s)", username, data["post_type"], video_id)
 
-            output_dir = self.config.downloads_dir / username
+            output_dir = self.config.resolve_output_dir(username)
             output_dir.mkdir(parents=True, exist_ok=True)
 
             dl = MediaDownloader(self.config, self.reporter)
             scraper = MediaScraper(self.config, output_dir, self.reporter)
 
-            item_result = self._download_item_with_retry(data, output_dir, dl, scraper)
+            item_result = self._download_item_with_retry(
+                data, output_dir, dl, scraper, saved_files
+            )
             if item_result is None:
                 failed_count += 1
                 continue
@@ -328,5 +347,8 @@ class DirectDownloader:
 
             elif item_result.status == "skipped":
                 skipped_count += 1
+
+        if saved_files:
+            scan_termux_media(saved_files, self.reporter)
 
         return self._report_final_summary(saved_count, skipped_count, failed_count)

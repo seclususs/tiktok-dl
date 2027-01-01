@@ -26,10 +26,102 @@ from typing import Any, Final
 from ttdl.events import Reporter
 
 PYPI_PLAYWRIGHT_URL: Final[str] = "https://pypi.org/pypi/playwright/json"
+TERMUX_INTERNAL_PREFIX: Final[str] = "/data/data/com.termux"
+MEDIA_SCAN_TIMEOUT_SECONDS: Final[int] = 30
 
 
 def is_termux() -> bool:
     return "com.termux" in os.environ.get("PREFIX", "")
+
+
+def _is_termux_private_path(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    posix = resolved.as_posix()
+    return posix == TERMUX_INTERNAL_PREFIX or posix.startswith(
+        f"{TERMUX_INTERNAL_PREFIX}/"
+    )
+
+
+def build_media_scan_commands(saved_files: Sequence[Path]) -> list[list[str]]:
+    seen_files: set[Path] = set()
+    by_folder: dict[Path, list[Path]] = {}
+
+    for path in saved_files:
+        if not path.is_file():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+
+        if resolved in seen_files or _is_termux_private_path(resolved):
+            continue
+
+        seen_files.add(resolved)
+        by_folder.setdefault(resolved.parent, []).append(resolved)
+
+    single_files: list[Path] = []
+    recursive_dirs: list[Path] = []
+    for folder, files in by_folder.items():
+        if len(files) == 1:
+            single_files.append(files[0])
+        else:
+            recursive_dirs.append(folder)
+
+    commands: list[list[str]] = []
+    if single_files:
+        commands.append(["termux-media-scan", *(str(p) for p in single_files)])
+    if recursive_dirs:
+        commands.append(["termux-media-scan", "-r", *(str(d) for d in recursive_dirs)])
+    return commands
+
+
+def scan_termux_media(
+    saved_files: Sequence[Path], reporter: Reporter | None = None
+) -> bool:
+    if not is_termux() or not saved_files:
+        return False
+
+    commands = build_media_scan_commands(saved_files)
+    if not commands:
+        return False
+
+    scan_bin = shutil.which("termux-media-scan")
+    if not scan_bin:
+        return False
+
+    all_ok = True
+    if reporter is not None:
+        reporter.set_status("Scanning media")
+    try:
+        for cmd in commands:
+            res = subprocess.run(
+                [scan_bin, *cmd[1:]],
+                capture_output=True,
+                text=True,
+                timeout=MEDIA_SCAN_TIMEOUT_SECONDS,
+                check=False,
+            )
+            if res.returncode != 0:
+                all_ok = False
+    except subprocess.TimeoutExpired:
+        _report(
+            reporter,
+            "warning",
+            "Media scan timed out (ensure Termux:API app is installed)",
+        )
+        all_ok = False
+    except (subprocess.SubprocessError, OSError) as e:
+        _report(reporter, "warning", "Media scan failed: %s", e)
+        all_ok = False
+    finally:
+        if reporter is not None:
+            reporter.clear_status()
+
+    return all_ok
 
 
 def _version_to_tuple(v: str) -> tuple[int, ...]:

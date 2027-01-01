@@ -28,7 +28,19 @@ max_retries = 3
 
 [browser]
 executable = ""
+
+[aliases]
+# custom_name = ["username1", "username2"]
 """
+
+TOML_BARE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+ALIAS_USERNAME_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9_.]+$")
+ALIAS_SECTION_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*\[aliases\]\s*(?:#.*)?$"
+)
+ANY_SECTION_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*\[[^\]]+\]\s*(?:#.*)?$"
+)
 
 CONFIG_SCHEMA: Final[dict[str, tuple[str, type]]] = {
     "min_video_height": ("scraper", int),
@@ -57,6 +69,170 @@ TMP_CLEAN_PATTERNS: Final[tuple[str, ...]] = (
 
 LOG_CLEAN_PATTERNS: Final[tuple[str, ...]] = ("*.log*", "*.html")
 CONFIG_CLEAN_FILES: Final[tuple[str, ...]] = ("config.toml", "cookies.txt")
+
+
+def _format_toml_str(value: str) -> str:
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _format_toml_key(key: str) -> str:
+    if TOML_BARE_KEY_RE.match(key):
+        return key
+    return _format_toml_str(key)
+
+
+def _normalize_alias_username(raw: str) -> str:
+    return raw.strip().strip("'\"").lstrip("@").lower()
+
+
+def _parse_alias_users_input(raw_value: str) -> list[str] | None:
+    stripped = raw_value.strip()
+    if not stripped or stripped == "[]":
+        return []
+
+    inner = stripped
+    if inner.startswith("[") and inner.endswith("]"):
+        inner = inner[1:-1]
+
+    users: list[str] = []
+    seen: set[str] = set()
+    for token in re.split(r"[,\s]+", inner):
+        if not token:
+            continue
+
+        user = _normalize_alias_username(token)
+        if not user or not ALIAS_USERNAME_RE.match(user):
+            return None
+
+        if user not in seen:
+            seen.add(user)
+            users.append(user)
+
+    return users
+
+
+def _scan_bracket_delta(line: str) -> int:
+    delta = 0
+    in_quote: str | None = None
+    escaped = False
+
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+
+        if in_quote == '"' and ch == "\\":
+            escaped = True
+            continue
+
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            continue
+
+        if ch in ('"', "'"):
+            in_quote = ch
+
+        elif ch == "#":
+            break
+
+        elif ch == "[":
+            delta += 1
+
+        elif ch == "]":
+            delta -= 1
+    return delta
+
+
+def _parse_assignment_key(assignment_text: str) -> str | None:
+    try:
+        parsed = tomllib.loads(assignment_text)
+    except tomllib.TOMLDecodeError:
+        return None
+    if len(parsed) != 1:
+        return None
+    return next(iter(parsed.keys()))
+
+
+def _find_aliases_section_bounds(lines: list[str]) -> tuple[int, int] | None:
+    start_idx: int | None = None
+
+    for idx, line in enumerate(lines):
+        if start_idx is None:
+            if ALIAS_SECTION_HEADER_RE.match(line):
+                start_idx = idx
+        elif ANY_SECTION_HEADER_RE.match(line):
+            return start_idx, idx
+
+    if start_idx is not None:
+        return start_idx, len(lines)
+    return None
+
+
+def _update_aliases_in_toml(content: str, target: str, users: list[str]) -> str:
+    lines = content.splitlines(keepends=True)
+    new_line = (
+        f"{_format_toml_key(target)} = "
+        f"[{', '.join(_format_toml_str(u) for u in users)}]\n"
+        if users
+        else ""
+    )
+    bounds = _find_aliases_section_bounds(lines)
+
+    if bounds is None:
+        if not users:
+            tomllib.loads(content)
+            return content
+        sep = "" if (not content or content.endswith("\n")) else "\n"
+        prefix = "" if not content else "\n"
+        new_content = f"{content}{sep}{prefix}[aliases]\n{new_line}"
+        tomllib.loads(new_content)
+        return new_content
+
+    sec_start, sec_end = bounds
+    body = lines[sec_start + 1 : sec_end]
+    match_span: tuple[int, int] | None = None
+    idx = 0
+
+    while idx < len(body):
+        stripped = body[idx].lstrip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+
+        block_start = idx
+        depth = _scan_bracket_delta(body[idx])
+        idx += 1
+
+        while idx < len(body) and depth > 0:
+            depth += _scan_bracket_delta(body[idx])
+            idx += 1
+
+        if _parse_assignment_key("".join(body[block_start:idx])) == target:
+            match_span = (block_start, idx)
+            break
+
+    if match_span is not None:
+        b_start, b_end = match_span
+        replacement = [new_line] if new_line else []
+        updated_body = body[:b_start] + replacement + body[b_end:]
+    elif new_line:
+        insert_at = len(body)
+
+        while insert_at > 0 and not body[insert_at - 1].strip():
+            insert_at -= 1
+
+        if insert_at > 0 and not body[insert_at - 1].endswith("\n"):
+            body[insert_at - 1] += "\n"
+
+        updated_body = body[:insert_at] + [new_line] + body[insert_at:]
+    else:
+        updated_body = body
+
+    new_content = "".join(lines[: sec_start + 1] + updated_body + lines[sec_end:])
+    tomllib.loads(new_content)
+    return new_content
 
 
 def _parse_size(size_str: str) -> int:
@@ -185,6 +361,10 @@ class AppConfig:
     # Browser
     browser_executable: str | None = None
 
+    # Output path aliases (target -> list of normalized usernames)
+    output_aliases: dict[str, list[str]] = field(default_factory=dict)
+    _alias_lookup: dict[str, str] = field(default_factory=dict, repr=False)
+
     def __post_init__(self) -> None:
         self.config_dir = get_config_dir()
         self.cache_dir = get_cache_dir()
@@ -252,8 +432,45 @@ class AppConfig:
     def _load_browser_section(self, section: dict[str, Any]) -> None:
         self.browser_executable = section.get("executable") or None
 
+    def _load_aliases_section(self, section: dict[str, Any]) -> None:
+        for target_raw, raw_users in section.items():
+            target = str(target_raw).strip()
+            if not target:
+                continue
+
+            items = (
+                raw_users
+                if isinstance(raw_users, list)
+                else ([raw_users] if isinstance(raw_users, str) else [])
+            )
+            users: list[str] = []
+            seen: set[str] = set()
+            for raw_user in items:
+                user = _normalize_alias_username(str(raw_user))
+                if not user or user in seen:
+                    continue
+                seen.add(user)
+                users.append(user)
+                self._alias_lookup[user] = target
+
+            if users:
+                self.output_aliases[target] = users
+
+    def resolve_output_dir(self, username: str) -> Path:
+        clean = username.strip().lstrip("@")
+        mapped = self._alias_lookup.get(clean.lower())
+        if not mapped:
+            return self.downloads_dir / clean
+
+        target_path = Path(os.path.expanduser(mapped))
+        if target_path.is_absolute():
+            return target_path
+        return self.downloads_dir / target_path
+
     def _load_toml(self) -> None:
         self.downloads_dir = get_default_downloads_dir()
+        self.output_aliases = {}
+        self._alias_lookup = {}
         if not self.cfg_path.exists():
             self.reset_config()
 
@@ -272,13 +489,28 @@ class AppConfig:
         if "browser" in data:
             self._load_browser_section(data["browser"])
 
+        if "aliases" in data and isinstance(data["aliases"], dict):
+            self._load_aliases_section(data["aliases"])
+
     def reset_config(self) -> None:
         with contextlib.suppress(OSError):
             self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
             self.cfg_path.write_text(DEFAULT_TOML_CONTENT, encoding="utf-8")
 
     def get_setting(self, key: str) -> Any:
-        normalized_key = key.split(".")[-1].strip()
+        raw = key.strip()
+        if raw == "aliases":
+            return "\n".join(
+                f"{k} = {', '.join(v)}" for k, v in self.output_aliases.items()
+            )
+
+        if raw.startswith("aliases."):
+            target = raw[len("aliases.") :].strip()
+            if target in self.output_aliases:
+                return ",".join(self.output_aliases[target])
+            return None
+
+        normalized_key = raw.split(".")[-1].strip()
         if normalized_key not in CONFIG_SCHEMA:
             return None
 
@@ -294,7 +526,31 @@ class AppConfig:
         return val
 
     def set_setting(self, raw_key: str, raw_value: str) -> bool:
-        normalized_key = raw_key.split(".")[-1].strip()
+        raw = raw_key.strip()
+        if raw.startswith("aliases."):
+            target = raw[len("aliases.") :].strip()
+            if not target:
+                return False
+
+            users = _parse_alias_users_input(raw_value)
+            if users is None:
+                return False
+
+            if not self.cfg_path.exists():
+                self.reset_config()
+
+            content = self.cfg_path.read_text(encoding="utf-8")
+            try:
+                new_content = _update_aliases_in_toml(content, target, users)
+            except tomllib.TOMLDecodeError:
+                return False
+
+            self.cfg_path.write_text(new_content, encoding="utf-8")
+            self._load_toml()
+            self._ensure_folders()
+            return True
+
+        normalized_key = raw.split(".")[-1].strip()
         if normalized_key not in CONFIG_SCHEMA:
             return False
 

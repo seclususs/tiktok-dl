@@ -1,5 +1,6 @@
 import contextlib
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -14,6 +15,7 @@ from ttdl.events import Reporter
 from ttdl.extractor import ProfileExtractor
 from ttdl.models import DateFilter, PhotoMetadata, PostItem
 from ttdl.scraper import IMAGE_POST_MARKER, MediaScraper
+from ttdl.termux import scan_termux_media
 
 
 def _resolve_author_string(author: Any, default_username: str) -> str:
@@ -50,7 +52,7 @@ class TikTokDownloader:
         self.browser_name, self.browser_path, self.session_dir = (
             resolve_browser_session(self.config)
         )
-        self.output_dir = self.config.downloads_dir / self.target_username
+        self.output_dir = self.config.resolve_output_dir(self.target_username)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     def _apply_date_filter(
@@ -92,18 +94,20 @@ class TikTokDownloader:
 
     def _download_photo_collection(
         self, photos: list[PhotoMetadata], dl: MediaDownloader
-    ) -> tuple[int, bool]:
+    ) -> tuple[int, bool, list[Path]]:
         photos_done = 0
         any_failed = False
+        saved_paths: list[Path] = []
 
         for ph in photos:
             photo_result = dl.download_photo(ph)
             if photo_result.status == "downloaded":
                 photos_done += 1
+                saved_paths.extend(photo_result.saved_paths)
             elif photo_result.status == "failed":
                 any_failed = True
 
-        return photos_done, any_failed
+        return photos_done, any_failed, saved_paths
 
     def _process_single_video(
         self,
@@ -111,58 +115,62 @@ class TikTokDownloader:
         do_photo: bool,
         scraper: MediaScraper,
         dl: MediaDownloader,
-    ) -> tuple[int, int, int, list[PostItem]]:
+    ) -> tuple[int, int, int, list[PostItem], list[Path]]:
         try:
             dl_url = scraper.fetch_download_link(video.url)
             if dl_url == IMAGE_POST_MARKER:
                 if not do_photo:
-                    return 0, 0, 1, []
+                    return 0, 0, 1, [], []
 
                 photos = scraper.fetch_photos(
                     video.url, video.video_id, video.create_time
                 )
-                photos_done, any_failed = self._download_photo_collection(photos, dl)
+                photos_done, any_failed, saved_paths = self._download_photo_collection(
+                    photos, dl
+                )
                 failed = [video] if any_failed else []
-                return 0, photos_done, 0, failed
+                return 0, photos_done, 0, failed, saved_paths
 
             video_result = dl.download_and_process_video(video, dl_url)
 
             if video_result.status == "downloaded":
-                return 1, 0, 0, []
+                return 1, 0, 0, [], list(video_result.saved_paths)
 
             if video_result.status == "skipped":
                 if video_result.reason and not video_result.reason.startswith("res "):
                     self.reporter.warning(
                         "Skipped %s (%s)", video.video_id, video_result.reason
                     )
-                return 0, 0, 1, []
+                return 0, 0, 1, [], []
 
-            return 0, 0, 0, [video]
+            return 0, 0, 0, [video], []
         except (TtdlError, requests.RequestException, OSError) as e:
             msg = str(e).split("\n")[0]
             self.reporter.error("Failed %s: %s", video.video_id, msg)
-            return 0, 0, 0, [video]
+            return 0, 0, 0, [video], []
 
     def _process_single_photo_post(
         self,
         photo_post: PostItem,
         scraper: MediaScraper,
         dl: MediaDownloader,
-    ) -> tuple[int, int, list[PostItem]]:
+    ) -> tuple[int, int, list[PostItem], list[Path]]:
         try:
             photos = scraper.fetch_photos(
                 photo_post.url, photo_post.video_id, photo_post.create_time
             )
             if not photos or all(ph.output_path.exists() for ph in photos):
-                return 0, 1, []
+                return 0, 1, [], []
 
-            photos_done, any_failed = self._download_photo_collection(photos, dl)
+            photos_done, any_failed, saved_paths = self._download_photo_collection(
+                photos, dl
+            )
             failed = [photo_post] if any_failed else []
-            return photos_done, 0, failed
+            return photos_done, 0, failed, saved_paths
         except (TtdlError, requests.RequestException, OSError) as e:
             msg = str(e).split("\n")[0]
             self.reporter.error("Failed %s: %s", photo_post.video_id, msg)
-            return 0, 0, [photo_post]
+            return 0, 0, [photo_post], []
 
     def _run_pass(
         self,
@@ -170,11 +178,12 @@ class TikTokDownloader:
         do_photo: bool,
         scraper: MediaScraper,
         dl: MediaDownloader,
-    ) -> tuple[int, int, int, list[PostItem]]:
+    ) -> tuple[int, int, int, list[PostItem], list[Path]]:
         videos_done = 0
         photos_done = 0
         skipped = 0
         failed_items: list[PostItem] = []
+        saved_paths: list[Path] = []
 
         total = len(items)
         try:
@@ -185,22 +194,26 @@ class TikTokDownloader:
 
                 self.reporter.set_status(f"Downloading {idx}/{total} ({item.video_id})")
                 if not item.is_photo:
-                    vd, pd, sd, fl = self._process_single_video(
+                    vd, pd, sd, fl, sp = self._process_single_video(
                         item, do_photo=do_photo, scraper=scraper, dl=dl
                     )
                     videos_done += vd
                     photos_done += pd
                     skipped += sd
                     failed_items.extend(fl)
+                    saved_paths.extend(sp)
                 else:
-                    pd, sd, fl_p = self._process_single_photo_post(item, scraper, dl)
+                    pd, sd, fl_p, sp_p = self._process_single_photo_post(
+                        item, scraper, dl
+                    )
                     photos_done += pd
                     skipped += sd
                     failed_items.extend(fl_p)
+                    saved_paths.extend(sp_p)
         finally:
             self.reporter.clear_status()
 
-        return videos_done, photos_done, skipped, failed_items
+        return videos_done, photos_done, skipped, failed_items, saved_paths
 
     def _fetch_profile_posts(
         self, extractor: ProfileExtractor
@@ -310,19 +323,26 @@ class TikTokDownloader:
         photos_done = 0
         skipped = init_skipped
         failed_items: list[PostItem] = []
+        saved_files: list[Path] = []
 
         while True:
             with self.reporter:
-                vd, pd, sd, fl = self._run_pass(items_to_process, do_photo, scraper, dl)
+                vd, pd, sd, fl, sp = self._run_pass(
+                    items_to_process, do_photo, scraper, dl
+                )
                 videos_done += vd
                 photos_done += pd
                 skipped += sd
                 failed_items = fl
+                saved_files.extend(sp)
 
             if not failed_items or not self.reporter.ask_retry():
                 break
 
             items_to_process = failed_items
+
+        if saved_files:
+            scan_termux_media(saved_files, self.reporter)
 
         self.reporter.print_summary(
             "Download Summary",

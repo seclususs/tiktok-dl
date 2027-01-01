@@ -147,6 +147,31 @@ ttdl config --reset
 | `max_retries`        | `3`                | Max download retries on failure.                    |
 | `executable`         | (Auto)             | Custom browser path (e.g. `C:\...\chrome.exe`).     |
 
+Map multiple usernames to a single output folder in `config.toml`:
+
+```toml
+[aliases]
+# Subfolder inside download_dir
+custom_name = ["username1", "username2"]
+
+# Absolute path
+"/path/to/folder" = ["username3", "username4"]
+```
+
+Or manage aliases via CLI:
+
+```bash
+# Group usernames into one output folder
+ttdl config set aliases.custom_name username1 username2
+
+# List or inspect aliases
+ttdl config get aliases
+ttdl config get aliases.custom_name
+
+# Remove an alias
+ttdl config set aliases.custom_name ""
+```
+
 ## Cache Management
 
 Clean temporary media chunks, old logs, and browser sessions:

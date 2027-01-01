@@ -133,7 +133,7 @@ def _build_config_parser(
         help="show, path, edit, set, get, reset",
     )
     p_config.add_argument("key", nargs="?", help="Config key (for set/get)")
-    p_config.add_argument("value", nargs="?", help="Value to set (for set)")
+    p_config.add_argument("value", nargs="*", help="Values to set (for set)")
     p_config.add_argument(
         "--edit",
         action="store_true",
@@ -314,12 +314,18 @@ def _ensure_playwright_installed(reporter: CliReporter) -> None:
 def _handle_config_set(
     args: argparse.Namespace, config: AppConfig, reporter: CliReporter
 ) -> int:
-    if not args.key or args.value is None:
+    values: list[str] = list(args.value or [])
+    if not args.key or not values:
         reporter.error("Usage: ttdl config set <key> <value>")
         return EXIT_FAILURE
 
-    if config.set_setting(args.key, args.value):
-        reporter.success("Set %s = %s", args.key, args.value)
+    is_alias = args.key.strip().startswith("aliases.")
+    raw_value = ",".join(values) if is_alias else " ".join(values)
+    if config.set_setting(args.key, raw_value):
+        if is_alias and not raw_value.strip():
+            reporter.success("Removed %s", args.key)
+        else:
+            reporter.success("Set %s = %s", args.key, raw_value)
         return EXIT_SUCCESS
 
     reporter.error("Invalid key or value: %s", args.key)
