@@ -69,6 +69,7 @@ TMP_CLEAN_PATTERNS: Final[tuple[str, ...]] = (
 
 LOG_CLEAN_PATTERNS: Final[tuple[str, ...]] = ("*.log*", "*.html")
 CONFIG_CLEAN_FILES: Final[tuple[str, ...]] = ("config.toml", "cookies.txt")
+FALLBACK_OUTPUT_FOLDER: Final[str] = "unknown_user"
 
 
 def _format_toml_str(value: str) -> str:
@@ -84,6 +85,15 @@ def _format_toml_key(key: str) -> str:
 
 def _normalize_alias_username(raw: str) -> str:
     return raw.strip().strip("'\"").lstrip("@").lower()
+
+
+def _sanitize_output_folder_name(username: str) -> str:
+    clean = username.strip().lstrip("@")
+    if not clean or not clean.strip("."):
+        return FALLBACK_OUTPUT_FOLDER
+    if clean.startswith("."):
+        return f"@{clean}"
+    return clean
 
 
 def _parse_alias_users_input(raw_value: str) -> list[str] | None:
@@ -102,7 +112,7 @@ def _parse_alias_users_input(raw_value: str) -> list[str] | None:
             continue
 
         user = _normalize_alias_username(token)
-        if not user or not ALIAS_USERNAME_RE.match(user):
+        if not user or not user.strip(".") or not ALIAS_USERNAME_RE.match(user):
             return None
 
         if user not in seen:
@@ -447,7 +457,7 @@ class AppConfig:
             seen: set[str] = set()
             for raw_user in items:
                 user = _normalize_alias_username(str(raw_user))
-                if not user or user in seen:
+                if not user or not user.strip(".") or user in seen:
                     continue
                 seen.add(user)
                 users.append(user)
@@ -460,7 +470,7 @@ class AppConfig:
         clean = username.strip().lstrip("@")
         mapped = self._alias_lookup.get(clean.lower())
         if not mapped:
-            return self.downloads_dir / clean
+            return self.downloads_dir / _sanitize_output_folder_name(clean)
 
         target_path = Path(os.path.expanduser(mapped))
         if target_path.is_absolute():

@@ -274,7 +274,8 @@ USERNAME_PATTERN: Final[re.Pattern[str]] = re.compile(r"^@?[a-zA-Z0-9_.]+$")
 
 def _is_username_target(target: str) -> bool:
     t = target.strip().strip("'\"")
-    return bool(t and t != "@" and USERNAME_PATTERN.match(t))
+    clean = t.lstrip("@")
+    return bool(clean and clean.strip(".") and USERNAME_PATTERN.match(t))
 
 
 def _is_url_or_file_target(target: str) -> bool:
